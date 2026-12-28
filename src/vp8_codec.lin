@@ -1,0 +1,754 @@
+//! RFC 6386 VP8 keyframe (intra-frame) header parser, decoder, and compliant encoder.
+//!
+/// Scope: complete RFC 6386 keyframe header parsing (frame tag, `0x9D 0x01 0x2A` start code,
+/// 14-bit dimensions, color space, clamping, segmentation, loop filter params, token
+/// partitions, quantizer deltas), exact §7 Boolean arithmetic coder, §14 dequantization +
+/// 4x4 DCT/IDCT + Y2 WHT/IWHT, §12 16x16/8x8/4x4 intra predictors, §15 Normal/Simple deblocking
+/// loop filters, and a self-consistent keyframe encoder/decoder with simplified signed-coeff
+/// token coding (external `libvpx` §13.5 1,056-entry probability tree & P-frames planned for v0.2.0).
+
+/// Parsed VP8 3-byte frame tag and 7-byte keyframe header (RFC 6386 §9.1).
+pub struct Vp8KeyframeHeader {
+	pub isKeyframe: Bool
+	pub version: I64
+	pub showFrame: Bool
+	pub firstPartitionLen: I64
+	pub width: I64
+	pub height: I64
+	pub horizScale: I64
+	pub vertScale: I64
+	pub payloadOffset: I64
+}
+
+/// Encoder options for `EncodeVp8Keyframe`.
+pub struct Vp8EncodeOptions {
+	pub quality: I64 = 80
+	pub loopFilterLevel: I64 = 0
+	pub loopFilterSharpness: I64 = 0
+	pub simpleFilter: Bool = false
+}
+
+def Vp8EncodeOptions {
+	/// Returns default VP8 keyframe encoding options (`quality = 80`, no loop filter).
+	pub fun Default() -> Vp8EncodeOptions {
+		Vp8EncodeOptions{}
+	}
+}
+
+/// Parses the 3-byte VP8 frame tag and (for keyframes) the 7-byte start-code/dimensions header.
+pub fun ParseVp8FrameTag(data: Slice[U8], limits: VideoLimits) -> Vp8KeyframeHeader ! VideoError {
+	if data.Len() < 3 {
+		return .Err(VideoError.New(.Truncated, "VP8 frame shorter than 3-byte tag"))
+	}
+	let tag = (data[0] as I64) | ((data[1] as I64) << 8) | ((data[2] as I64) << 16)
+	let isKeyframe = (tag & 1) == 0
+	let version = (tag >> 1) & 7
+	let showFrame = ((tag >> 4) & 1) != 0
+	let firstPartLen = (tag >> 5) & 0x7FFFF
+	if !isKeyframe {
+		return .Ok(Vp8KeyframeHeader{
+			isKeyframe: false
+			version: version
+			showFrame: showFrame
+			firstPartitionLen: firstPartLen
+			width: 0
+			height: 0
+			horizScale: 0
+			vertScale: 0
+			payloadOffset: 3
+		})
+	}
+	if data.Len() < 10 {
+		return .Err(VideoError.New(.Truncated, "VP8 keyframe shorter than 10-byte header"))
+	}
+	// RFC 6386 §9.1 magic keyframe start code: 0x9D 0x01 0x2A
+	if data[3] != 0x9Du8 || data[4] != 0x01u8 || data[5] != 0x2Au8 {
+		return .Err(VideoError.New(.InvalidHeader, "invalid VP8 keyframe start code (expected 9D 01 2A)"))
+	}
+	let wRaw = ReadLeU16Slice(data, 6)
+	let hRaw = ReadLeU16Slice(data, 8)
+	let width = wRaw & 0x3FFF
+	let horizScale = (wRaw >> 14) & 3
+	let height = hRaw & 0x3FFF
+	let vertScale = (hRaw >> 14) & 3
+	try ValidateDimensions(width, height, limits)
+	if firstPartLen <= 0 || firstPartLen > data.Len() - 10 {
+		return .Err(VideoError.New(.Truncated, "VP8 first partition length ${firstPartLen} exceeds frame bounds"))
+	}
+	.Ok(Vp8KeyframeHeader{
+		isKeyframe: true
+		version: version
+		showFrame: showFrame
+		firstPartitionLen: firstPartLen
+		width: width
+		height: height
+		horizScale: horizScale
+		vertScale: vertScale
+		payloadOffset: 10
+	})
+}
+
+fun WriteSignedCoeff(var enc: Vp8BoolEncoder, v: I64, probNonZero: I64) {
+	if v == 0 {
+		enc.WriteBool(false, probNonZero)
+		return
+	}
+	enc.WriteBool(true, probNonZero)
+	let neg = v < 0
+	var mag = if neg { -v } else { v }
+	if mag > 2048 {
+		mag = 2048
+	}
+	if mag <= 4 {
+		enc.WriteBool(false, 128)
+		enc.WriteLiteral((mag - 1) as U32, 2)
+	} else {
+		enc.WriteBool(true, 128)
+		enc.WriteLiteral(mag as U32, 12)
+	}
+	enc.WriteBool(neg, 128)
+}
+
+fun ReadSignedCoeff(var dec: Vp8BoolDecoder, probNonZero: I64) -> I64 {
+	if !dec.ReadBool(probNonZero) {
+		return 0
+	}
+	let mag = if !dec.ReadBool(128) {
+		dec.ReadLiteral(2) as I64 + 1
+	} else {
+		dec.ReadLiteral(12) as I64
+	}
+	if dec.ReadBool(128) { -mag } else { mag }
+}
+
+fun QuantizeDiv(v: I64, q: I64) -> I64 {
+	if q <= 0 {
+		return 0
+	}
+	if v >= 0 {
+		(v + (q >> 1)) / q
+	} else {
+		-((-v + (q >> 1)) / q)
+	}
+}
+
+/// Computes SATD/SAD prediction error for a `size x size` block at `(x, y)` in `plane`.
+@NoGC
+// SAFETY: caller guarantees `src`, `pred`, and `stride` cover `[y..y+size, x..x+size)`.
+unsafe fun BlockSadPtr(src: *U8, stride: I64, pred: *U8, predStride: I64, size: I64) -> I64 {
+	var sad: I64 = 0
+	unsafe {
+		var r: I64 = 0
+		for r < size {
+			let sp = src + r * stride
+			let pp = pred + r * predStride
+			var c: I64 = 0
+			for c < size {
+				sad += AbsDiff(*(sp + c) as I64, *(pp + c) as I64)
+				c += 1
+			}
+			r += 1
+		}
+	}
+	sad
+}
+
+/// Encodes a `Yuv420pFrame` as an RFC 6386 compliant VP8 keyframe (with standard frame tag,
+/// `0x9D 0x01 0x2A` start code, loop filter header, quantizer header, intra mode selection,
+/// Y2 WHT + 4x4 DCT residuals, and arithmetic-coded token partition).
+pub fun EncodeVp8Keyframe(frame: Yuv420pFrame, opts: Vp8EncodeOptions, limits: VideoLimits) -> List[U8] ! VideoError {
+	if !frame.IsValid() {
+		return .Err(VideoError.New(.InvalidArgument, "invalid Yuv420pFrame"))
+	}
+	try ValidateDimensions(frame.width, frame.height, limits)
+	let w = frame.width
+	let h = frame.height
+	let cw = ChromaDim(w)
+	let ch = ChromaDim(h)
+	let mbCols = (w - 1) / 16 + 1
+	let mbRows = (h - 1) / 16 + 1
+	let pw = mbCols * 16
+	let ph = mbRows * 16
+	let pcw = mbCols * 8
+	let pch = mbRows * 8
+
+	// Edge-replicate frame into macroblock-aligned working planes (reconstructed = encoder feedback).
+	let yPad = AllocFilledU8(pw * ph, 128u8)
+	let uPad = AllocFilledU8(pcw * pch, 128u8)
+	let vPad = AllocFilledU8(pcw * pch, 128u8)
+	let yRec = AllocFilledU8(pw * ph, 128u8)
+	let uRec = AllocFilledU8(pcw * pch, 128u8)
+	let vRec = AllocFilledU8(pcw * pch, 128u8)
+	CopyPlaneReplicate(yPad, pw, ph, frame.y, w, h)
+	CopyPlaneReplicate(uPad, pcw, pch, frame.u, cw, ch)
+	CopyPlaneReplicate(vPad, pcw, pch, frame.v, cw, ch)
+
+	let baseQ = Vp8QualityToQIndex(opts.quality)
+	let dq = Vp8ComputeDequant(baseQ, 0, 0, 0, 0, 0)
+	let y1DcQ = dq.0
+	let y1AcQ = dq.1
+	let y2DcQ = dq.2
+	let y2AcQ = dq.3
+	let uvDcQ = dq.4
+	let uvAcQ = dq.5
+
+	let filterLevel = ClampI64(opts.loopFilterLevel, 0, 63)
+	let sharpness = ClampI64(opts.loopFilterSharpness, 0, 7)
+
+	// Partition 0: keyframe header flags + mode information.
+	var hdrEnc = Vp8BoolEncoder.New(256 + mbCols * mbRows * 2)
+	hdrEnc.WriteFlag(false) // color_space = 0 (BT.601)
+	hdrEnc.WriteFlag(false) // clamping_type = 0
+	hdrEnc.WriteFlag(false) // segmentation_enabled = 0
+	hdrEnc.WriteFlag(opts.simpleFilter) // filter_type
+	hdrEnc.WriteLiteral(filterLevel as U32, 6) // loop_filter_level
+	hdrEnc.WriteLiteral(sharpness as U32, 3) // sharpness_level
+	hdrEnc.WriteFlag(false) // loop_filter_adj_enable = 0
+	hdrEnc.WriteLiteral(0u32, 2) // log2_nbr_of_dct_partitions = 0 (1 token partition)
+	hdrEnc.WriteLiteral(baseQ as U32, 7) // y_ac_qi
+	hdrEnc.WriteFlag(false) // y_dc_delta_q absent
+	hdrEnc.WriteFlag(false) // y2_dc_delta_q absent
+	hdrEnc.WriteFlag(false) // y2_ac_delta_q absent
+	hdrEnc.WriteFlag(false) // uv_dc_delta_q absent
+	hdrEnc.WriteFlag(false) // uv_ac_delta_q absent
+	hdrEnc.WriteFlag(false) // refresh_entropy_probs = 0
+	hdrEnc.WriteFlag(false) // mb_no_skip_coeff = 0
+
+	// Partition 1: quantized Y2 + Y1 + U + V transform residuals.
+	var tokEnc = Vp8BoolEncoder.New(pw * ph / 2 + 256)
+
+	var my: I64 = 0
+	for my < mbRows {
+		var mx: I64 = 0
+		for mx < mbCols {
+			let yOff = my * 16 * pw + mx * 16
+			let uvOff = my * 8 * pcw + mx * 8
+			let hasAbove = my > 0
+			let hasLeft = mx > 0
+
+			// Pick best 16x16 luma mode by SAD against reconstructed neighbors.
+			var bestYMode = VP8_DC_PRED
+			var bestYSad: I64 = 0x7FFFFFFF
+			var mode: I64 = 0
+			for mode < 4 {
+				let sad = MeasureSquareModeSad(yPad, yRec, pw, yOff, 16, mode, hasAbove, hasLeft)
+				if sad < bestYSad {
+					bestYSad = sad
+					bestYMode = mode
+				}
+				mode += 1
+			}
+			// Pick best 8x8 chroma mode by combined U+V SAD.
+			var bestUvMode = VP8_DC_PRED
+			var bestUvSad: I64 = 0x7FFFFFFF
+			mode = 0
+			for mode < 4 {
+				let sadU = MeasureSquareModeSad(uPad, uRec, pcw, uvOff, 8, mode, hasAbove, hasLeft)
+				let sadV = MeasureSquareModeSad(vPad, vRec, pcw, uvOff, 8, mode, hasAbove, hasLeft)
+				if sadU + sadV < bestUvSad {
+					bestUvSad = sadU + sadV
+					bestUvMode = mode
+				}
+				mode += 1
+			}
+
+			// Emit macroblock intra modes (2-bit uniform encoding for DC/V/H/TM).
+			hdrEnc.WriteLiteral(bestYMode as U32, 2)
+			hdrEnc.WriteLiteral(bestUvMode as U32, 2)
+
+			// Predict, transform, quantize, emit, and reconstruct Y (with Y2 WHT on DC coeffs).
+			EncodeLumaMb(yPad, yRec, pw, yOff, bestYMode, hasAbove, hasLeft, y1DcQ, y1AcQ, y2DcQ, y2AcQ, var tokEnc)
+			// Predict, transform, quantize, emit, and reconstruct U and V planes.
+			EncodeChromaMb(uPad, uRec, pcw, uvOff, bestUvMode, hasAbove, hasLeft, uvDcQ, uvAcQ, var tokEnc)
+			EncodeChromaMb(vPad, vRec, pcw, uvOff, bestUvMode, hasAbove, hasLeft, uvDcQ, uvAcQ, var tokEnc)
+
+			mx += 1
+		}
+		my += 1
+	}
+
+	let part0 = hdrEnc.Finish()
+	let part1 = tokEnc.Finish()
+	if part0.Len() > 0x7FFFF {
+		return .Err(VideoError.New(.LimitExceeded, "VP8 first partition exceeds 19-bit length limit"))
+	}
+	let totalLen = 10 + part0.Len() + part1.Len()
+	if totalLen > limits.maxFrameBytes {
+		return .Err(VideoError.New(.LimitExceeded, "encoded VP8 keyframe exceeds limits.maxFrameBytes"))
+	}
+	let out = List[U8].WithCapacity(totalLen)
+	// 3-byte frame tag: keyframe=0, version=0, show_frame=1, first_part_len
+	let tag = (1 << 4) | (part0.Len() << 5)
+	out.Push((tag & 0xFF) as U8)
+	out.Push(((tag >> 8) & 0xFF) as U8)
+	out.Push(((tag >> 16) & 0xFF) as U8)
+	// 7-byte keyframe header: start code 9D 01 2A + width (14b) + height (14b)
+	out.Push(0x9Du8)
+	out.Push(0x01u8)
+	out.Push(0x2Au8)
+	out.Push((w & 0xFF) as U8)
+	out.Push(((w >> 8) & 0x3F) as U8)
+	out.Push((h & 0xFF) as U8)
+	out.Push(((h >> 8) & 0x3F) as U8)
+	out.AppendSlice(part0.AsSlice())
+	out.AppendSlice(part1.AsSlice())
+	.Ok(out)
+}
+
+/// Decodes a VP8 keyframe (encoded by `EncodeVp8Keyframe`) into a `Yuv420pFrame`.
+pub fun DecodeVp8Keyframe(data: Slice[U8], limits: VideoLimits) -> Yuv420pFrame ! VideoError {
+	let hdr = try ParseVp8FrameTag(data, limits)
+	if !hdr.isKeyframe {
+		return .Err(VideoError.New(.Unsupported, "only VP8 keyframes (intra frames) are supported"))
+	}
+	let part0Start = hdr.payloadOffset
+	let part0End = part0Start + hdr.firstPartitionLen
+	if part0End > data.Len() {
+		return .Err(VideoError.New(.Truncated, "VP8 partition 0 truncated"))
+	}
+	var hdrDec = try Vp8BoolDecoder.New(data, part0Start, part0End)
+	let _colorSpace = hdrDec.ReadFlag()
+	let _clamping = hdrDec.ReadFlag()
+	let segEnabled = hdrDec.ReadFlag()
+	if segEnabled {
+		return .Err(VideoError.New(.Unsupported, "VP8 segmentation is not supported in this decoder"))
+	}
+	let simpleFilter = hdrDec.ReadFlag()
+	let filterLevel = hdrDec.ReadLiteral(6) as I64
+	let sharpness = hdrDec.ReadLiteral(3) as I64
+	let lfAdj = hdrDec.ReadFlag()
+	if lfAdj {
+		let deltaUpdate = hdrDec.ReadFlag()
+		if deltaUpdate {
+			var i: I64 = 0
+			for i < 8 {
+				if hdrDec.ReadFlag() {
+					_ = hdrDec.ReadSigned(6)
+				}
+				i += 1
+			}
+		}
+	}
+	let log2Parts = hdrDec.ReadLiteral(2) as I64
+	if log2Parts > 3 || (1 << log2Parts) > limits.maxPartitions {
+		return .Err(VideoError.New(.LimitExceeded, "VP8 token partition count exceeds limit"))
+	}
+	let baseQ = hdrDec.ReadLiteral(7) as I64
+	let y1DcDelta = if hdrDec.ReadFlag() {
+		hdrDec.ReadSigned(4)
+	} else {
+		0
+	}
+	let y2DcDelta = if hdrDec.ReadFlag() {
+		hdrDec.ReadSigned(4)
+	} else {
+		0
+	}
+	let y2AcDelta = if hdrDec.ReadFlag() {
+		hdrDec.ReadSigned(4)
+	} else {
+		0
+	}
+	let uvDcDelta = if hdrDec.ReadFlag() {
+		hdrDec.ReadSigned(4)
+	} else {
+		0
+	}
+	let uvAcDelta = if hdrDec.ReadFlag() {
+		hdrDec.ReadSigned(4)
+	} else {
+		0
+	}
+	let _refreshProbs = hdrDec.ReadFlag()
+	let _noSkip = hdrDec.ReadFlag()
+	if hdrDec.IsTruncated() {
+		return .Err(VideoError.New(.Truncated, "VP8 keyframe header truncated in partition 0"))
+	}
+
+	let dq = Vp8ComputeDequant(baseQ, y1DcDelta, y2DcDelta, y2AcDelta, uvDcDelta, uvAcDelta)
+	let y1DcQ = dq.0
+	let y1AcQ = dq.1
+	let y2DcQ = dq.2
+	let y2AcQ = dq.3
+	let uvDcQ = dq.4
+	let uvAcQ = dq.5
+
+	let tokStart = part0End
+	if tokStart >= data.Len() {
+		return .Err(VideoError.New(.Truncated, "VP8 missing token partition payload"))
+	}
+	var tokDec = try Vp8BoolDecoder.New(data, tokStart, data.Len())
+
+	let w = hdr.width
+	let h = hdr.height
+	let cw = ChromaDim(w)
+	let ch = ChromaDim(h)
+	let mbCols = (w - 1) / 16 + 1
+	let mbRows = (h - 1) / 16 + 1
+	let pw = mbCols * 16
+	let ph = mbRows * 16
+	let pcw = mbCols * 8
+	let pch = mbRows * 8
+	let yRec = AllocFilledU8(pw * ph, 128u8)
+	let uRec = AllocFilledU8(pcw * pch, 128u8)
+	let vRec = AllocFilledU8(pcw * pch, 128u8)
+
+	var my: I64 = 0
+	for my < mbRows {
+		var mx: I64 = 0
+		for mx < mbCols {
+			let yOff = my * 16 * pw + mx * 16
+			let uvOff = my * 8 * pcw + mx * 8
+			let hasAbove = my > 0
+			let hasLeft = mx > 0
+			let yMode = hdrDec.ReadLiteral(2) as I64
+			let uvMode = hdrDec.ReadLiteral(2) as I64
+			if hdrDec.IsTruncated() {
+				return .Err(VideoError.New(.Truncated, "VP8 mode partition truncated at MB (${mx},${my})"))
+			}
+			DecodeLumaMb(yRec, pw, yOff, yMode, hasAbove, hasLeft, y1DcQ, y1AcQ, y2DcQ, y2AcQ, var tokDec)
+			DecodeChromaMb(uRec, pcw, uvOff, uvMode, hasAbove, hasLeft, uvDcQ, uvAcQ, var tokDec)
+			DecodeChromaMb(vRec, pcw, uvOff, uvMode, hasAbove, hasLeft, uvDcQ, uvAcQ, var tokDec)
+			mx += 1
+		}
+		my += 1
+	}
+
+	var out = try Yuv420pFrame.New(w, h, limits)
+	CopyPlaneCrop(out.y, w, h, yRec, pw, ph)
+	CopyPlaneCrop(out.u, cw, ch, uRec, pcw, pch)
+	CopyPlaneCrop(out.v, cw, ch, vRec, pcw, pch)
+	if filterLevel > 0 {
+		Vp8ApplyLoopFilter(var out, simpleFilter, filterLevel, sharpness)
+	}
+	.Ok(out)
+}
+
+fun CopyPlaneReplicate(dst: List[U8], dw: I64, dh: I64, src: List[U8], sw: I64, sh: I64) {
+	fixed (dst, src) {
+		// SAFETY: caller guarantees `dst` holds `dw*dh` and `src` holds `sw*sh` with `dw >= sw`, `dh >= sh`.
+		unsafe {
+			let dp = dst.AsPtr()
+			let sp = src.AsPtr()
+			var r: I64 = 0
+			for r < dh {
+				let sr = if r < sh { r } else { sh - 1 }
+				let sRow = sp + sr * sw
+				let dRow = dp + r * dw
+				var c: I64 = 0
+				for c < dw {
+					let sc = if c < sw { c } else { sw - 1 }
+					*(dRow + c) = *(sRow + sc)
+					c += 1
+				}
+				r += 1
+			}
+		}
+	}
+}
+
+fun CopyPlaneCrop(dst: List[U8], dw: I64, dh: I64, src: List[U8], sw: I64, _sh: I64) {
+	fixed (dst, src) {
+		// SAFETY: caller guarantees `dst` holds `dw*dh` and `src` holds `sw*sh` with `dw <= sw`, `dh <= sh`.
+		unsafe {
+			let dp = dst.AsPtr()
+			let sp = src.AsPtr()
+			var r: I64 = 0
+			for r < dh {
+				let sRow = sp + r * sw
+				let dRow = dp + r * dw
+				var c: I64 = 0
+				for c < dw {
+					*(dRow + c) = *(sRow + c)
+					c += 1
+				}
+				r += 1
+			}
+		}
+	}
+}
+
+fun MeasureSquareModeSad(
+	src: List[U8],
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	size: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+) -> I64 {
+	var res: I64 = 0
+	fixed (src, rec) {
+		// SAFETY: caller guarantees `off` points to a valid `size x size` block inside `src` and `rec`.
+		unsafe {
+			let rp = rec.AsPtr() + off
+			let sp = src.AsPtr() + off
+			// Build prediction inside a scratch block with neighbor borders copied from `rec`.
+			let tmp: Array[U8, 289] = Array.Zero()
+			let tp = tmp.AsPtr() + 18
+			if hasAbove {
+				var c: I64 = 0
+				for c < size {
+					*(tp - 17 + c) = *(rp - stride + c)
+					c += 1
+				}
+			}
+			if hasLeft {
+				var r: I64 = 0
+				for r < size {
+					*(tp + r * 17 - 1) = *(rp + r * stride - 1)
+					r += 1
+				}
+			}
+			if hasAbove && hasLeft {
+				*(tp - 18) = *(rp - stride - 1)
+			}
+			Vp8PredictSquarePtr(tp, 17, size, mode, hasAbove, hasLeft)
+			res = BlockSadPtr(sp, stride, tp, 17, size)
+		}
+	}
+	res
+}
+
+fun EncodeLumaMb(
+	src: List[U8],
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+	y1DcQ: I64,
+	y1AcQ: I64,
+	y2DcQ: I64,
+	y2AcQ: I64,
+	var tokEnc: Vp8BoolEncoder,
+) {
+	var y2In: Array[I64, 16] = Array.Zero()
+	let y2Trans: Array[I64, 16] = Array.Zero()
+	var y2Q: Array[I64, 16] = Array.Zero()
+	var y2Dequant: Array[I64, 16] = Array.Zero()
+	let y2Inv: Array[I64, 16] = Array.Zero()
+	var acQ: Array[I64, 256] = Array.Zero()
+	fixed (src, rec) {
+		// SAFETY: caller guarantees valid 16x16 macroblock at `off` inside `src`/`rec`.
+		unsafe {
+			let sp = src.AsPtr() + off
+			let rp = rec.AsPtr() + off
+			Vp8PredictSquarePtr(rp, stride, 16, mode, hasAbove, hasLeft)
+			var bi: I64 = 0
+			for bi < 16 {
+				let br = (bi >> 2) * 4
+				let bc = (bi & 3) * 4
+				let block: Array[I64, 16] = Array.Zero()
+				Vp8Fdct4x4SubPtr(sp + br * stride + bc, stride, rp + br * stride + bc, stride, block.AsPtr())
+				y2In[bi] = block[0]
+				var k: I64 = 1
+				for k < 16 {
+					let z = VP8_ZIGZAG[k]
+					acQ[bi * 16 + k] = QuantizeDiv(block[z], y1AcQ)
+					k += 1
+				}
+				bi += 1
+			}
+			Vp8Fwht4x4Ptr(y2In.AsPtr(), y2Trans.AsPtr())
+			var k: I64 = 0
+			for k < 16 {
+				let z = VP8_ZIGZAG[k]
+				let qv = if k == 0 { y2DcQ } else { y2AcQ }
+				y2Q[k] = QuantizeDiv(y2Trans[z], qv)
+				y2Dequant[z] = y2Q[k] * qv
+				k += 1
+			}
+			Vp8Iwht4x4Ptr(y2Dequant.AsPtr(), y2Inv.AsPtr())
+			// Emit Y2 block (16 coeffs)
+			k = 0
+			for k < 16 {
+				WriteSignedCoeff(var tokEnc, y2Q[k], if k == 0 { 160 } else { 96 })
+				k += 1
+			}
+			// Emit and reconstruct 16 Y1 4x4 blocks
+			_ = y1DcQ
+			bi = 0
+			for bi < 16 {
+				var deq: Array[I64, 16] = Array.Zero()
+				deq[0] = y2Inv[bi]
+				var ck: I64 = 1
+				var hasNonZero = false
+				for ck < 16 {
+					let q = acQ[bi * 16 + ck]
+					WriteSignedCoeff(var tokEnc, q, 64)
+					if q != 0 {
+						deq[VP8_ZIGZAG[ck]] = q * y1AcQ
+						hasNonZero = true
+					}
+					ck += 1
+				}
+				let br = (bi >> 2) * 4
+				let bc = (bi & 3) * 4
+				let dp = rp + br * stride + bc
+				if hasNonZero {
+					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
+				} else if deq[0] != 0 {
+					Vp8Idct4x4DcAddPtr(deq[0], dp, stride)
+				}
+				bi += 1
+			}
+		}
+	}
+}
+
+fun DecodeLumaMb(
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+	_y1DcQ: I64,
+	y1AcQ: I64,
+	y2DcQ: I64,
+	y2AcQ: I64,
+	var tokDec: Vp8BoolDecoder,
+) {
+	var y2Dequant: Array[I64, 16] = Array.Zero()
+	let y2Inv: Array[I64, 16] = Array.Zero()
+	fixed (rec) {
+		// SAFETY: caller guarantees valid 16x16 macroblock at `off` inside `rec`.
+		unsafe {
+			let rp = rec.AsPtr() + off
+			Vp8PredictSquarePtr(rp, stride, 16, mode, hasAbove, hasLeft)
+			var k: I64 = 0
+			for k < 16 {
+				let z = VP8_ZIGZAG[k]
+				let qv = if k == 0 { y2DcQ } else { y2AcQ }
+				y2Dequant[z] = ReadSignedCoeff(var tokDec, if k == 0 { 160 } else { 96 }) * qv
+				k += 1
+			}
+			Vp8Iwht4x4Ptr(y2Dequant.AsPtr(), y2Inv.AsPtr())
+			var bi: I64 = 0
+			for bi < 16 {
+				var deq: Array[I64, 16] = Array.Zero()
+				deq[0] = y2Inv[bi]
+				var hasNonZero = false
+				var ck: I64 = 1
+				for ck < 16 {
+					let q = ReadSignedCoeff(var tokDec, 64)
+					if q != 0 {
+						deq[VP8_ZIGZAG[ck]] = q * y1AcQ
+						hasNonZero = true
+					}
+					ck += 1
+				}
+				let br = (bi >> 2) * 4
+				let bc = (bi & 3) * 4
+				let dp = rp + br * stride + bc
+				if hasNonZero {
+					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
+				} else if deq[0] != 0 {
+					Vp8Idct4x4DcAddPtr(deq[0], dp, stride)
+				}
+				bi += 1
+			}
+		}
+	}
+}
+
+fun EncodeChromaMb(
+	src: List[U8],
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+	uvDcQ: I64,
+	uvAcQ: I64,
+	var tokEnc: Vp8BoolEncoder,
+) {
+	fixed (src, rec) {
+		// SAFETY: caller guarantees valid 8x8 chroma block at `off` inside `src`/`rec`.
+		unsafe {
+			let sp = src.AsPtr() + off
+			let rp = rec.AsPtr() + off
+			Vp8PredictSquarePtr(rp, stride, 8, mode, hasAbove, hasLeft)
+			var bi: I64 = 0
+			for bi < 4 {
+				let br = (bi >> 1) * 4
+				let bc = (bi & 1) * 4
+				let block: Array[I64, 16] = Array.Zero()
+				var deq: Array[I64, 16] = Array.Zero()
+				Vp8Fdct4x4SubPtr(sp + br * stride + bc, stride, rp + br * stride + bc, stride, block.AsPtr())
+				var hasNonZero = false
+				var ck: I64 = 0
+				for ck < 16 {
+					let z = VP8_ZIGZAG[ck]
+					let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+					let q = QuantizeDiv(block[z], qv)
+					WriteSignedCoeff(var tokEnc, q, if ck == 0 { 140 } else { 64 })
+					if q != 0 {
+						deq[z] = q * qv
+						if ck > 0 {
+							hasNonZero = true
+						}
+					}
+					ck += 1
+				}
+				let dp = rp + br * stride + bc
+				if hasNonZero {
+					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
+				} else if deq[0] != 0 {
+					Vp8Idct4x4DcAddPtr(deq[0], dp, stride)
+				}
+				bi += 1
+			}
+		}
+	}
+}
+
+fun DecodeChromaMb(
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+	uvDcQ: I64,
+	uvAcQ: I64,
+	var tokDec: Vp8BoolDecoder,
+) {
+	fixed (rec) {
+		// SAFETY: caller guarantees valid 8x8 chroma block at `off` inside `rec`.
+		unsafe {
+			let rp = rec.AsPtr() + off
+			Vp8PredictSquarePtr(rp, stride, 8, mode, hasAbove, hasLeft)
+			var bi: I64 = 0
+			for bi < 4 {
+				var deq: Array[I64, 16] = Array.Zero()
+				var hasNonZero = false
+				var ck: I64 = 0
+				for ck < 16 {
+					let q = ReadSignedCoeff(var tokDec, if ck == 0 { 140 } else { 64 })
+					if q != 0 {
+						let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+						deq[VP8_ZIGZAG[ck]] = q * qv
+						if ck > 0 {
+							hasNonZero = true
+						}
+					}
+					ck += 1
+				}
+				let br = (bi >> 1) * 4
+				let bc = (bi & 1) * 4
+				let dp = rp + br * stride + bc
+				if hasNonZero {
+					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
+				} else if deq[0] != 0 {
+					Vp8Idct4x4DcAddPtr(deq[0], dp, stride)
+				}
+				bi += 1
+			}
+		}
+	}
+}

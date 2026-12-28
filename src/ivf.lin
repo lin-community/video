@@ -1,0 +1,152 @@
+//! IVF (`DKIF`) container reader and writer (VP8/VP9/AV1/MJPG).
+
+const IVF_HEADER_SIZE: I64 = 32
+const IVF_FRAME_HEADER_SIZE: I64 = 12
+
+/// Parsed 32-byte IVF (`DKIF`) container header.
+pub struct IvfHeader {
+	pub version: I64
+	pub fourcc: FourCC
+	pub width: I64
+	pub height: I64
+	pub timebaseDen: U32
+	pub timebaseNum: U32
+	pub frameCount: U32
+}
+
+/// Single encapsulated frame read from or written to an IVF container.
+pub struct IvfFrame {
+	pub pts: U64
+	pub data: List[U8]
+}
+
+/// Decoded IVF container holding header metadata and all frame payloads.
+pub struct IvfFile {
+	pub header: IvfHeader
+	pub frames: List[IvfFrame]
+}
+
+/// Parses and validates a 32-byte IVF (`DKIF`) file header.
+pub fun ParseIvfHeader(data: Slice[U8], limits: VideoLimits) -> IvfHeader ! VideoError {
+	if data.Len() < IVF_HEADER_SIZE {
+		return .Err(VideoError.New(.Truncated, "IVF header shorter than 32 bytes"))
+	}
+	if data[0] != b'D' || data[1] != b'K' || data[2] != b'I' || data[3] != b'F' {
+		return .Err(VideoError.New(.InvalidHeader, "missing DKIF signature"))
+	}
+	let version = ReadLeU16Slice(data, 4)
+	if version != 0 {
+		return .Err(VideoError.New(.Unsupported, "unsupported IVF version ${version}"))
+	}
+	let headerLen = ReadLeU16Slice(data, 6)
+	if headerLen != IVF_HEADER_SIZE {
+		return .Err(VideoError.New(.InvalidHeader, "invalid IVF header length ${headerLen}"))
+	}
+	let fourcc = FourCC.FromU32(ReadLeU32Slice(data, 8))
+	let width = ReadLeU16Slice(data, 12)
+	let height = ReadLeU16Slice(data, 14)
+	try ValidateDimensions(width, height, limits)
+	let tbDen = ReadLeU32Slice(data, 16)
+	let tbNum = ReadLeU32Slice(data, 20)
+	if tbDen == 0u32 || tbNum == 0u32 {
+		return .Err(VideoError.New(.InvalidHeader, "IVF timebase numerator/denominator must be non-zero"))
+	}
+	let frameCount = ReadLeU32Slice(data, 24)
+	if frameCount as I64 > limits.maxFrames {
+		return .Err(VideoError.New(.LimitExceeded, "IVF frameCount exceeds limits.maxFrames"))
+	}
+	.Ok(IvfHeader{
+		version: version
+		fourcc: fourcc
+		width: width
+		height: height
+		timebaseDen: tbDen
+		timebaseNum: tbNum
+		frameCount: frameCount
+	})
+}
+
+/// Decodes an entire IVF byte stream into header + frame payloads with strict bounds checks.
+pub fun DecodeIvf(data: Slice[U8], limits: VideoLimits) -> IvfFile ! VideoError {
+	if data.Len() > limits.maxTotalBytes {
+		return .Err(VideoError.New(.LimitExceeded, "IVF input exceeds limits.maxTotalBytes"))
+	}
+	let hdr = try ParseIvfHeader(data, limits)
+	let frames: List[IvfFrame] = []
+	var pos = IVF_HEADER_SIZE
+	let totalLen = data.Len()
+	for pos < totalLen {
+		if totalLen - pos < IVF_FRAME_HEADER_SIZE {
+			return .Err(VideoError.New(.Truncated, "truncated IVF frame header"))
+		}
+		if frames.Len() >= limits.maxFrames {
+			return .Err(VideoError.New(.LimitExceeded, "IVF frame count exceeds limits.maxFrames"))
+		}
+		let frameSize = ReadLeU32Slice(data, pos) as I64
+		let pts = ReadLeU64Slice(data, pos + 4)
+		pos += IVF_FRAME_HEADER_SIZE
+		if frameSize < 0 || frameSize > limits.maxFrameBytes {
+			return .Err(VideoError.New(.LimitExceeded, "IVF frame size exceeds limits.maxFrameBytes"))
+		}
+		if frameSize > totalLen - pos {
+			return .Err(VideoError.New(.Truncated, "truncated IVF frame payload"))
+		}
+		let payload = List[U8].WithCapacity(frameSize)
+		if frameSize > 0 {
+			payload.AppendSlice(data[pos..pos + frameSize])
+		}
+		frames.Push(IvfFrame{ pts: pts; data: payload })
+		pos += frameSize
+	}
+	.Ok(IvfFile{ header: hdr; frames: frames })
+}
+
+/// Encodes `header` and `frames` into a standard IVF (`DKIF`) container byte stream.
+pub fun EncodeIvf(header: IvfHeader, frames: List[IvfFrame], limits: VideoLimits) -> List[U8] ! VideoError {
+	try ValidateDimensions(header.width, header.height, limits)
+	if header.timebaseDen == 0u32 || header.timebaseNum == 0u32 {
+		return .Err(VideoError.New(.InvalidArgument, "IVF timebase numerator/denominator must be non-zero"))
+	}
+	if frames.Len() > limits.maxFrames {
+		return .Err(VideoError.New(.LimitExceeded, "frame count exceeds limits.maxFrames"))
+	}
+	var totalBytes = IVF_HEADER_SIZE
+	var i: I64 = 0
+	for i < frames.Len() {
+		let sz = frames[i].data.Len()
+		if sz > limits.maxFrameBytes {
+			return .Err(VideoError.New(.LimitExceeded, "frame payload exceeds limits.maxFrameBytes"))
+		}
+		if sz > limits.maxTotalBytes - totalBytes - IVF_FRAME_HEADER_SIZE {
+			return .Err(VideoError.New(.LimitExceeded, "encoded IVF exceeds limits.maxTotalBytes"))
+		}
+		totalBytes += IVF_FRAME_HEADER_SIZE + sz
+		i += 1
+	}
+	var out = List[U8].WithCapacity(totalBytes)
+	out.Push(b'D')
+	out.Push(b'K')
+	out.Push(b'I')
+	out.Push(b'F')
+	AppendLeU16(var out, 0)
+	AppendLeU16(var out, IVF_HEADER_SIZE)
+	AppendLeU32(var out, header.fourcc.ToU32())
+	AppendLeU16(var out, header.width)
+	AppendLeU16(var out, header.height)
+	AppendLeU32(var out, header.timebaseDen)
+	AppendLeU32(var out, header.timebaseNum)
+	AppendLeU32(var out, frames.Len() as U32)
+	AppendLeU32(var out, 0u32)
+
+	i = 0
+	for i < frames.Len() {
+		let fr = frames[i]
+		AppendLeU32(var out, fr.data.Len() as U32)
+		AppendLeU64(var out, fr.pts)
+		if fr.data.Len() > 0 {
+			out.AppendSlice(fr.data.AsSlice())
+		}
+		i += 1
+	}
+	.Ok(out)
+}

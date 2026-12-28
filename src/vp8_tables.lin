@@ -1,0 +1,127 @@
+//! RFC 6386 VP8 quantization lookup tables, zigzag orders, prediction mode trees, and token probability tables.
+
+// 16x16 luma / 8x8 chroma prediction modes (RFC 6386 §11).
+pub const VP8_DC_PRED: I64 = 0
+pub const VP8_V_PRED: I64 = 1
+pub const VP8_H_PRED: I64 = 2
+pub const VP8_TM_PRED: I64 = 3
+pub const VP8_B_PRED: I64 = 4
+
+// 4x4 luma sub-block intra prediction modes (RFC 6386 §12.3).
+pub const VP8_B_DC_PRED: I64 = 0
+pub const VP8_B_TM_PRED: I64 = 1
+pub const VP8_B_VE_PRED: I64 = 2
+pub const VP8_B_HE_PRED: I64 = 3
+pub const VP8_B_LD_PRED: I64 = 4
+pub const VP8_B_RD_PRED: I64 = 5
+pub const VP8_B_VR_PRED: I64 = 6
+pub const VP8_B_VL_PRED: I64 = 7
+pub const VP8_B_HD_PRED: I64 = 8
+pub const VP8_B_HU_PRED: I64 = 9
+
+// Coefficient token indices (RFC 6386 §13.2).
+const VP8_DCT_0: I64 = 0
+const VP8_DCT_1: I64 = 1
+const VP8_DCT_2: I64 = 2
+const VP8_DCT_3: I64 = 3
+const VP8_DCT_4: I64 = 4
+const VP8_DCT_CAT1: I64 = 5
+const VP8_DCT_CAT2: I64 = 6
+const VP8_DCT_CAT3: I64 = 7
+const VP8_DCT_CAT4: I64 = 8
+const VP8_DCT_CAT5: I64 = 9
+const VP8_DCT_CAT6: I64 = 10
+const VP8_DCT_EOB: I64 = 11
+
+// RFC 6386 §14.1 DC dequantization lookup table (128 entries).
+const VP8_DC_QLOOKUP: Slice[I64] = [
+	4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23,
+	23, 24, 25, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43, 44,
+	45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+	68, 69, 70, 71, 72, 73, 74, 75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91,
+	93, 95, 96, 98, 100, 101, 102, 104, 106, 108, 110, 112, 114, 116, 118, 122, 124, 126, 128, 130,
+	132, 134, 136, 138, 140, 143, 145, 148, 151, 154, 157,
+]
+
+// RFC 6386 §14.1 AC dequantization lookup table (128 entries).
+const VP8_AC_QLOOKUP: Slice[I64] = [
+	4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+	29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+	53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
+	77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+	101, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 130, 132, 134, 136,
+	138, 140, 144, 148, 152, 156, 160, 164, 168, 172, 176, 284,
+]
+
+// RFC 6386 zigzag scan order for 4x4 blocks.
+const VP8_ZIGZAG: Slice[I64] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+// RFC 6386 §13.3 coefficient band mapping.
+const VP8_COEF_BANDS: Slice[I64] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7]
+
+// RFC 6386 §11.2 keyframe 16x16 luma mode tree & fixed probabilities.
+const VP8_KF_YMODE_TREE: Slice[I64] = [-4, 2, 4, 6, 0, -1, -2, -3]
+const VP8_KF_YMODE_PROBS: Slice[I64] = [145, 156, 163, 128]
+
+// RFC 6386 §11.3 keyframe 8x8 chroma mode tree & fixed probabilities.
+const VP8_UV_MODE_TREE: Slice[I64] = [0, 2, -1, 4, -2, -3]
+const VP8_KF_UV_MODE_PROBS: Slice[I64] = [142, 114, 183]
+
+// RFC 6386 §11.5 4x4 intra sub-block mode tree.
+const VP8_BMODE_TREE: Slice[I64] = [
+	0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9,
+]
+
+// RFC 6386 §13.2 coefficient token tree.
+const VP8_COEF_TREE: Slice[I64] = [
+	-11, 2, 0, 4, -1, 6, 8, 12, -2, 10, -3, -4, 14, 16, -5, -6, 18, 20, -7, -8, -9, -10,
+]
+
+// RFC 6386 §13.2 extra-bit probability tables for dct_cat1..dct_cat6 (0-terminated).
+const VP8_CAT1_PROBS: Slice[I64] = [159]
+const VP8_CAT2_PROBS: Slice[I64] = [165, 145]
+const VP8_CAT3_PROBS: Slice[I64] = [173, 148, 140]
+const VP8_CAT4_PROBS: Slice[I64] = [176, 155, 140, 135]
+const VP8_CAT5_PROBS: Slice[I64] = [180, 157, 141, 134, 130]
+const VP8_CAT6_PROBS: Slice[I64] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+// Default flat keyframe coefficient probability row (for tokens 0..10 in RFC 6386 §13.4).
+// Note: keyframe frames encode explicit probability updates in the frame header when overriding defaults.
+const VP8_BASE_COEF_PROBS: Slice[I64] = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128]
+
+@NoGC
+fun Vp8ClampQIndex(q: I64) -> I64 {
+	ClampI64(q, 0, 127)
+}
+
+/// Computes VP8 dequantizers `(y1Dc, y1Ac, y2Dc, y2Ac, uvDc, uvAc)` from RFC 6386 §14.1.
+@NoGC
+fun Vp8ComputeDequant(
+	baseQ: I64,
+	y1DcDelta: I64,
+	y2DcDelta: I64,
+	y2AcDelta: I64,
+	uvDcDelta: I64,
+	uvAcDelta: I64,
+) -> struct(I64, I64, I64, I64, I64, I64) {
+	let y1Dc = VP8_DC_QLOOKUP[Vp8ClampQIndex(baseQ + y1DcDelta)]
+	let y1Ac = VP8_AC_QLOOKUP[Vp8ClampQIndex(baseQ)]
+	let y2Dc = VP8_DC_QLOOKUP[Vp8ClampQIndex(baseQ + y2DcDelta)] * 2
+	var y2Ac = VP8_AC_QLOOKUP[Vp8ClampQIndex(baseQ + y2AcDelta)] * 155 / 100
+	if y2Ac < 8 {
+		y2Ac = 8
+	}
+	var uvDc = VP8_DC_QLOOKUP[Vp8ClampQIndex(baseQ + uvDcDelta)]
+	if uvDc > 132 {
+		uvDc = 132
+	}
+	let uvAc = VP8_AC_QLOOKUP[Vp8ClampQIndex(baseQ + uvAcDelta)]
+	.(y1Dc, y1Ac, y2Dc, y2Ac, uvDc, uvAc)
+}
+
+/// Maps a quality value in `0..=100` to a VP8 `qindex` in `0..=127` (100 = lowest quantizer / best quality).
+@NoGC
+fun Vp8QualityToQIndex(quality: I64) -> I64 {
+	let q = ClampI64(quality, 0, 100)
+	ClampI64(127 - q * 127 / 100, 0, 127)
+}

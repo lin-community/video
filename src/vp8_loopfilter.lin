@@ -1,0 +1,185 @@
+//! `@NoGC` RFC 6386 Section 15 VP8 Normal and Simple deblocking loop filters.
+
+@NoGC
+fun AbsDiff(a: I64, b: I64) -> I64 {
+	if a > b { a - b } else { b - a }
+}
+
+@NoGC
+fun ClampSignedByte(v: I64) -> I64 {
+	ClampI64(v, -128, 127)
+}
+
+@NoGC
+fun Vp8FilterCommon(q1: I64, p1: I64, q0: I64, p0: I64, useOuterTaps: Bool) -> I64 {
+	var a = ClampSignedByte(3 * (q0 - p0))
+	if useOuterTaps {
+		a = ClampSignedByte(a + ClampSignedByte(p1 - q1))
+	}
+	a
+}
+
+/// Applies RFC 6386 §15.2 Normal 4-tap or 6-tap filter across one pixel edge.
+@NoGC
+// SAFETY: caller guarantees `base - 4*step` through `base + 3*step` are valid inside the plane.
+unsafe fun Vp8FilterPixelNormalPtr(base: *U8, step: I64, mblim: I64, lim: I64, hevThresh: I64, isMbEdge: Bool) {
+	unsafe {
+		let p3 = *(base - 4 * step) as I64
+		let p2 = *(base - 3 * step) as I64
+		let p1 = *(base - 2 * step) as I64
+		let p0 = *(base - step) as I64
+		let q0 = *base as I64
+		let q1 = *(base + step) as I64
+		let q2 = *(base + 2 * step) as I64
+		let q3 = *(base + 3 * step) as I64
+
+		// Edge filter mask (RFC 6386 §15.2)
+		if AbsDiff(p0, q0) * 2 + (AbsDiff(p1, q1) >> 1) > mblim {
+			return
+		}
+		if AbsDiff(p3, p2) > lim || AbsDiff(p2, p1) > lim || AbsDiff(p1, p0) > lim ||
+				AbsDiff(q3, q2) > lim || AbsDiff(q2, q1) > lim || AbsDiff(q1, q0) > lim {
+			return
+		}
+		let hev = AbsDiff(p1, p0) > hevThresh || AbsDiff(q1, q0) > hevThresh
+		if hev || !isMbEdge {
+			let f = Vp8FilterCommon(q1, p1, q0, p0, hev)
+			let f1 = ClampSignedByte(f + 4) >> 3
+			let f2 = ClampSignedByte(f + 3) >> 3
+			*(base - step) = ClampByte(p0 + f2)
+			*base = ClampByte(q0 - f1)
+			if !hev {
+				let a = (f1 + 1) >> 1
+				*(base - 2 * step) = ClampByte(p1 + a)
+				*(base + step) = ClampByte(q1 - a)
+			}
+		} else {
+			let w = ClampSignedByte(ClampSignedByte(p1 - q1) + 3 * (q0 - p0))
+			let a1 = ClampSignedByte((27 * w + 63) >> 7)
+			let a2 = ClampSignedByte((18 * w + 63) >> 7)
+			let a3 = ClampSignedByte((9 * w + 63) >> 7)
+			*(base - step) = ClampByte(p0 + a1)
+			*base = ClampByte(q0 - a1)
+			*(base - 2 * step) = ClampByte(p1 + a2)
+			*(base + step) = ClampByte(q1 - a2)
+			*(base - 3 * step) = ClampByte(p2 + a3)
+			*(base + 2 * step) = ClampByte(q2 - a3)
+		}
+	}
+}
+
+/// Applies RFC 6386 §15.3 Simple deblocking filter across one pixel edge.
+@NoGC
+// SAFETY: caller guarantees `base - 2*step` through `base + step` are valid inside the plane.
+unsafe fun Vp8FilterPixelSimplePtr(base: *U8, step: I64, mblim: I64) {
+	unsafe {
+		let p1 = *(base - 2 * step) as I64
+		let p0 = *(base - step) as I64
+		let q0 = *base as I64
+		let q1 = *(base + step) as I64
+		if AbsDiff(p0, q0) * 2 + (AbsDiff(p1, q1) >> 1) > mblim {
+			return
+		}
+		let f = ClampSignedByte(ClampSignedByte(p1 - q1) + 3 * (q0 - p0))
+		let f1 = ClampSignedByte(f + 4) >> 3
+		let f2 = ClampSignedByte(f + 3) >> 3
+		*(base - step) = ClampByte(p0 + f2)
+		*base = ClampByte(q0 - f1)
+	}
+}
+
+/// Applies VP8 loop filtering (normal or simple) across macroblock edges of a decoded frame.
+pub fun Vp8ApplyLoopFilter(var frame: Yuv420pFrame, simpleFilter: Bool, level: I64, sharpness: I64) {
+	if level <= 0 || !frame.IsValid() {
+		return
+	}
+	let lvl = ClampI64(level, 1, 63)
+	let sharp = ClampI64(sharpness, 0, 7)
+	var lim = lvl
+	if sharp > 0 {
+		lim = lvl >> (if sharp > 4 { 2 } else { 1 })
+		if lim > 9 - sharp {
+			lim = 9 - sharp
+		}
+	}
+	if lim < 1 {
+		lim = 1
+	}
+	let mblim = 2 * (lvl + 2) + lim
+	let hevThresh = if lvl >= 40 {
+		2
+	} else if lvl >= 15 {
+		1
+	} else {
+		0
+	}
+	let w = frame.width
+	let h = frame.height
+	let cw = ChromaDim(w)
+	let ch = ChromaDim(h)
+	let yBuf = frame.y
+	let uBuf = frame.u
+	let vBuf = frame.v
+	fixed (yBuf, uBuf, vBuf) {
+		// SAFETY: loops restrict edge positions to `[4..dim-4]` so all 4-tap/6-tap offsets stay in bounds.
+		unsafe {
+			let yp = yBuf.AsPtr()
+			let up = uBuf.AsPtr()
+			let vp = vBuf.AsPtr()
+
+			// Luma vertical macroblock edges (x = 16, 32, ...)
+			var x: I64 = 16
+			for x + 4 <= w {
+				var y: I64 = 0
+				for y < h {
+					let bp = yp + y * w + x
+					if simpleFilter {
+						Vp8FilterPixelSimplePtr(bp, 1, mblim)
+					} else {
+						Vp8FilterPixelNormalPtr(bp, 1, mblim, lim, hevThresh, true)
+					}
+					y += 1
+				}
+				x += 16
+			}
+			// Luma horizontal macroblock edges (y = 16, 32, ...)
+			var y: I64 = 16
+			for y + 4 <= h {
+				var cx: I64 = 0
+				for cx < w {
+					let bp = yp + y * w + cx
+					if simpleFilter {
+						Vp8FilterPixelSimplePtr(bp, w, mblim)
+					} else {
+						Vp8FilterPixelNormalPtr(bp, w, mblim, lim, hevThresh, true)
+					}
+					cx += 1
+				}
+				y += 16
+			}
+			if !simpleFilter {
+				// Chroma vertical & horizontal macroblock edges (x/y = 8, 16, ...)
+				var ux: I64 = 8
+				for ux + 4 <= cw {
+					var uy: I64 = 0
+					for uy < ch {
+						Vp8FilterPixelNormalPtr(up + uy * cw + ux, 1, mblim, lim, hevThresh, true)
+						Vp8FilterPixelNormalPtr(vp + uy * cw + ux, 1, mblim, lim, hevThresh, true)
+						uy += 1
+					}
+					ux += 8
+				}
+				var uy: I64 = 8
+				for uy + 4 <= ch {
+					var ux2: I64 = 0
+					for ux2 < cw {
+						Vp8FilterPixelNormalPtr(up + uy * cw + ux2, cw, mblim, lim, hevThresh, true)
+						Vp8FilterPixelNormalPtr(vp + uy * cw + ux2, cw, mblim, lim, hevThresh, true)
+						ux2 += 1
+					}
+					uy += 8
+				}
+			}
+		}
+	}
+}

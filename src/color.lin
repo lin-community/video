@@ -1,0 +1,315 @@
+//! `@NoGC` BT.601 and BT.709 limited-range YUV420p <-> RGBA8 conversion kernels.
+//!
+//! Uses `fixed` raw pointer loops with 2x2 chroma sharing and zero heap allocation
+//! in the `*Into` entry points.
+
+/// Converts `frame` (limited-range BT.601 or BT.709 YUV420p) into tightly packed RGBA8 bytes in `out`.
+pub fun Yuv420pToRgbaInto(frame: Yuv420pFrame, cs: ColorSpace, var out: List[U8]) -> Unit ! VideoError {
+	if !frame.IsValid() {
+		return .Err(VideoError.New(.InvalidArgument, "invalid Yuv420pFrame plane sizes"))
+	}
+	let w = frame.width
+	let h = frame.height
+	if w > 0x7FFFFFFF / 4 || h > 0x7FFFFFFF / 4 / w {
+		return .Err(VideoError.New(.LimitExceeded, "RGBA output byte count overflows"))
+	}
+	let need = w * h * 4
+	out.Clear()
+	out.Reserve(need)
+	// SAFETY: capacity is `need`, and every byte in `[0..need)` is written below.
+	unsafe out.SetLen(need)
+
+	let yBuf = frame.y
+	let uBuf = frame.u
+	let vBuf = frame.v
+	let cw = ChromaDim(w)
+	fixed (yBuf, uBuf, vBuf, out) {
+		// SAFETY: `frame.IsValid()` verified `y.Len() == w*h`, `u.Len() == v.Len() == cw*ch`,
+		// and `out.Len() == w*h*4`. All pointer indices stay strictly inside those bounds.
+		unsafe {
+			match cs {
+				.Bt601 => Yuv420pToRgbaKernelPtr(
+					out.AsPtr(),
+					yBuf.AsPtr(),
+					uBuf.AsPtr(),
+					vBuf.AsPtr(),
+					w,
+					h,
+					cw,
+					298,
+					0,
+					409,
+					-100,
+					-208,
+					516,
+					0,
+				)
+				.Bt709 => Yuv420pToRgbaKernelPtr(
+					out.AsPtr(),
+					yBuf.AsPtr(),
+					uBuf.AsPtr(),
+					vBuf.AsPtr(),
+					w,
+					h,
+					cw,
+					298,
+					0,
+					459,
+					-55,
+					-136,
+					541,
+					0,
+				)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Allocates and returns tightly packed RGBA8 bytes decoded from `frame`.
+pub fun Yuv420pToRgba(frame: Yuv420pFrame, cs: ColorSpace) -> List[U8] ! VideoError {
+	var out: List[U8] = []
+	try Yuv420pToRgbaInto(frame, cs, var out)
+	.Ok(out)
+}
+
+@NoGC
+// SAFETY: caller guarantees `dst` holds `w*h*4`, `yPtr` holds `w*h`, `uPtr`/`vPtr` hold `cw*((h+1)/2)`.
+unsafe fun Yuv420pToRgbaKernelPtr(
+	dst: *U8,
+	yPtr: *U8,
+	uPtr: *U8,
+	vPtr: *U8,
+	w: I64,
+	h: I64,
+	cw: I64,
+	cy: I64,
+	_rU: I64,
+	rV: I64,
+	gU: I64,
+	gV: I64,
+	bU: I64,
+	_bV: I64,
+) {
+	unsafe {
+		var row: I64 = 0
+		for row < h {
+			let yRow = yPtr + row * w
+			let uvRow = (row >> 1) * cw
+			let uRow = uPtr + uvRow
+			let vRow = vPtr + uvRow
+			let dRow = dst + row * w * 4
+			var col: I64 = 0
+			for col + 2 <= w {
+				let uvCol = col >> 1
+				let u = *(uRow + uvCol) as I64 - 128
+				let v = *(vRow + uvCol) as I64 - 128
+				let rAdd = rV * v + 128
+				let gAdd = gU * u + gV * v + 128
+				let bAdd = bU * u + 128
+
+				let y0 = *(yRow + col) as I64 - 16
+				let c0 = (if y0 < 0 { 0 } else { y0 }) * cy
+				let dp0 = dRow + col * 4
+				*dp0 = ClampByte((c0 + rAdd) >> 8)
+				*(dp0 + 1) = ClampByte((c0 + gAdd) >> 8)
+				*(dp0 + 2) = ClampByte((c0 + bAdd) >> 8)
+				*(dp0 + 3) = 255u8
+
+				let y1 = *(yRow + col + 1) as I64 - 16
+				let c1 = (if y1 < 0 { 0 } else { y1 }) * cy
+				let dp1 = dp0 + 4
+				*dp1 = ClampByte((c1 + rAdd) >> 8)
+				*(dp1 + 1) = ClampByte((c1 + gAdd) >> 8)
+				*(dp1 + 2) = ClampByte((c1 + bAdd) >> 8)
+				*(dp1 + 3) = 255u8
+				col += 2
+			}
+			if col < w {
+				let uvCol = col >> 1
+				let u = *(uRow + uvCol) as I64 - 128
+				let v = *(vRow + uvCol) as I64 - 128
+				let y0 = *(yRow + col) as I64 - 16
+				let c0 = (if y0 < 0 { 0 } else { y0 }) * cy
+				let dp0 = dRow + col * 4
+				*dp0 = ClampByte((c0 + rV * v + 128) >> 8)
+				*(dp0 + 1) = ClampByte((c0 + gU * u + gV * v + 128) >> 8)
+				*(dp0 + 2) = ClampByte((c0 + bU * u + 128) >> 8)
+				*(dp0 + 3) = 255u8
+			}
+			row += 1
+		}
+	}
+}
+
+/// Converts tightly packed RGBA8 bytes (`width * height * 4`) into limited-range YUV420p.
+pub fun RgbaToYuv420pInto(
+	rgba: Slice[U8],
+	width: I64,
+	height: I64,
+	cs: ColorSpace,
+	var frame: Yuv420pFrame,
+) -> Unit ! VideoError {
+	if width <= 0 || height <= 0 {
+		return .Err(VideoError.New(.InvalidArgument, "dimensions must be positive"))
+	}
+	if width > 0x7FFFFFFF / 4 || height > 0x7FFFFFFF / 4 / width {
+		return .Err(VideoError.New(.LimitExceeded, "RGBA byte count overflows"))
+	}
+	let needRgba = width * height * 4
+	if rgba.Len() < needRgba {
+		return .Err(VideoError.New(.Truncated, "RGBA input shorter than width*height*4"))
+	}
+	let cw = ChromaDim(width)
+	let ch = ChromaDim(height)
+	let yLen = width * height
+	let uvLen = cw * ch
+	frame.width = width
+	frame.height = height
+	frame.y.Clear()
+	frame.y.Reserve(yLen)
+	frame.u.Clear()
+	frame.u.Reserve(uvLen)
+	frame.v.Clear()
+	frame.v.Reserve(uvLen)
+	// SAFETY: capacities are >= `yLen`/`uvLen`, and every element is written below.
+	unsafe {
+		frame.y.SetLen(yLen)
+		frame.u.SetLen(uvLen)
+		frame.v.SetLen(uvLen)
+	}
+	let yBuf = frame.y
+	let uBuf = frame.u
+	let vBuf = frame.v
+	fixed (rgba, yBuf, uBuf, vBuf) {
+		// SAFETY: `rgba.Len() >= width*height*4`, `yBuf.Len() == width*height`,
+		// `uBuf.Len() == vBuf.Len() == cw*ch`.
+		unsafe {
+			match cs {
+				.Bt601 => RgbaToYuv420pKernelPtr(
+					rgba.AsPtr(),
+					yBuf.AsPtr(),
+					uBuf.AsPtr(),
+					vBuf.AsPtr(),
+					width,
+					height,
+					cw,
+					66,
+					129,
+					25,
+					-38,
+					-74,
+					112,
+					112,
+					-94,
+					-18,
+				)
+				.Bt709 => RgbaToYuv420pKernelPtr(
+					rgba.AsPtr(),
+					yBuf.AsPtr(),
+					uBuf.AsPtr(),
+					vBuf.AsPtr(),
+					width,
+					height,
+					cw,
+					47,
+					157,
+					16,
+					-26,
+					-87,
+					112,
+					112,
+					-102,
+					-10,
+				)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Allocates and converts tightly packed RGBA8 bytes into a `Yuv420pFrame`.
+pub fun RgbaToYuv420p(
+	rgba: Slice[U8],
+	width: I64,
+	height: I64,
+	cs: ColorSpace,
+	limits: VideoLimits,
+) -> Yuv420pFrame ! VideoError {
+	try ValidateDimensions(width, height, limits)
+	var frame = Yuv420pFrame{
+		width: width
+		height: height
+		y: []
+		u: []
+		v: []
+	}
+	try RgbaToYuv420pInto(rgba, width, height, cs, var frame)
+	.Ok(frame)
+}
+
+@NoGC
+// SAFETY: caller guarantees `src` holds `w*h*4`, `yPtr` holds `w*h`, `uPtr`/`vPtr` hold `cw*((h+1)/2)`.
+unsafe fun RgbaToYuv420pKernelPtr(
+	src: *U8,
+	yPtr: *U8,
+	uPtr: *U8,
+	vPtr: *U8,
+	w: I64,
+	h: I64,
+	cw: I64,
+	yR: I64,
+	yG: I64,
+	yB: I64,
+	uR: I64,
+	uG: I64,
+	uB: I64,
+	vR: I64,
+	vG: I64,
+	vB: I64,
+) {
+	unsafe {
+		let stride = w * 4
+		var row: I64 = 0
+		for row < h {
+			let sRow = src + row * stride
+			let yRow = yPtr + row * w
+			var col: I64 = 0
+			for col < w {
+				let sp = sRow + col * 4
+				let r = *sp as I64
+				let g = *(sp + 1) as I64
+				let b = *(sp + 2) as I64
+				*(yRow + col) = ClampByte(((yR * r + yG * g + yB * b + 128) >> 8) + 16)
+				col += 1
+			}
+			row += 1
+		}
+		var cy: I64 = 0
+		let ch = (h - 1) / 2 + 1
+		for cy < ch {
+			let r0 = cy * 2
+			let r1 = if r0 + 1 < h { r0 + 1 } else { r0 }
+			let sRow0 = src + r0 * stride
+			let sRow1 = src + r1 * stride
+			let uRow = uPtr + cy * cw
+			let vRow = vPtr + cy * cw
+			var cx: I64 = 0
+			for cx < cw {
+				let c0 = cx * 2
+				let c1 = if c0 + 1 < w { c0 + 1 } else { c0 }
+				let p00 = sRow0 + c0 * 4
+				let p10 = sRow0 + c1 * 4
+				let p01 = sRow1 + c0 * 4
+				let p11 = sRow1 + c1 * 4
+				let rAvg = (*p00 as I64 + *p10 as I64 + *p01 as I64 + *p11 as I64 + 2) >> 2
+				let gAvg = (*(p00 + 1) as I64 + *(p10 + 1) as I64 + *(p01 + 1) as I64 + *(p11 + 1) as I64 + 2) >> 2
+				let bAvg = (*(p00 + 2) as I64 + *(p10 + 2) as I64 + *(p01 + 2) as I64 + *(p11 + 2) as I64 + 2) >> 2
+				*(uRow + cx) = ClampByte(((uR * rAvg + uG * gAvg + uB * bAvg + 128) >> 8) + 128)
+				*(vRow + cx) = ClampByte(((vR * rAvg + vG * gAvg + vB * bAvg + 128) >> 8) + 128)
+				cx += 1
+			}
+			cy += 1
+		}
+	}
+}

@@ -1,0 +1,160 @@
+//! MJPEG sequence framing (SOI..EOI splitter) and baseline SOF0/SOF2 metadata parser.
+
+/// Byte span of a single JPEG frame inside an MJPEG stream.
+pub struct MjpegFrameSpan {
+	pub start: I64
+	pub end: I64
+	pub width: I64
+	pub height: I64
+	pub components: I64
+}
+
+/// Parses width, height, and component count from a JPEG frame's SOF0/SOF1/SOF2 marker.
+pub fun ParseMjpegFrameInfo(frame: Slice[U8], limits: VideoLimits) -> struct(I64, I64, I64) ! VideoError {
+	let n = frame.Len()
+	if n < 4 || frame[0] != 0xFFu8 || frame[1] != 0xD8u8 {
+		return .Err(VideoError.New(.InvalidHeader, "MJPEG frame missing SOI marker"))
+	}
+	var pos: I64 = 2
+	for pos < n {
+		if frame[pos] != 0xFFu8 {
+			pos += 1
+			continue
+		}
+		for pos < n && frame[pos] == 0xFFu8 {
+			pos += 1
+		}
+		if pos >= n {
+			break
+		}
+		let marker = frame[pos]
+		pos += 1
+		if marker == 0xD9u8 || marker == 0xDAu8 {
+			break
+		}
+		if marker == 0x00u8 || marker == 0xD8u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) || marker == 0x01u8 {
+			continue
+		}
+		if n - pos < 2 {
+			return .Err(VideoError.New(.Truncated, "truncated JPEG segment length"))
+		}
+		let segLen = ((frame[pos] as I64) << 8) | (frame[pos + 1] as I64)
+		if segLen < 2 || segLen > n - pos {
+			return .Err(VideoError.New(.Truncated, "invalid JPEG segment length ${segLen}"))
+		}
+		if marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8 {
+			if segLen < 8 {
+				return .Err(VideoError.New(.InvalidHeader, "truncated JPEG SOF segment"))
+			}
+			let h = ((frame[pos + 3] as I64) << 8) | (frame[pos + 4] as I64)
+			let w = ((frame[pos + 5] as I64) << 8) | (frame[pos + 6] as I64)
+			let comps = frame[pos + 7] as I64
+			try ValidateDimensions(w, h, limits)
+			return .Ok(.(w, h, comps))
+		}
+		pos += segLen
+	}
+	.Err(VideoError.New(.InvalidHeader, "MJPEG frame missing SOF marker"))
+}
+
+/// Scans an MJPEG byte stream and returns validated `(start, end)` spans for every embedded JPEG frame.
+pub fun SplitMjpegFrames(data: Slice[U8], limits: VideoLimits) -> List[MjpegFrameSpan] ! VideoError {
+	let n = data.Len()
+	if n > limits.maxTotalBytes {
+		return .Err(VideoError.New(.LimitExceeded, "MJPEG stream exceeds limits.maxTotalBytes"))
+	}
+	let spans: List[MjpegFrameSpan] = []
+	var pos: I64 = 0
+	for pos + 1 < n {
+		// Locate SOI (0xFF 0xD8)
+		var soi: I64 = -1
+		fixed (data) {
+			// SAFETY: `data` is pinned and `pos + 1 < n` guards `data[pos]` and `data[pos + 1]`.
+			unsafe {
+				let dp = data.AsPtr()
+				for pos + 1 < n {
+					if *(dp + pos) == 0xFFu8 && *(dp + pos + 1) == 0xD8u8 {
+						soi = pos
+						break
+					}
+					pos += 1
+				}
+			}
+		}
+		if soi < 0 {
+			break
+		}
+		if spans.Len() >= limits.maxFrames {
+			return .Err(VideoError.New(.LimitExceeded, "MJPEG frame count exceeds limits.maxFrames"))
+		}
+		// Walk marker segments until SOS, then scan entropy data for EOI (0xFF 0xD9) skipping stuffed 0xFF 0x00.
+		var scan = soi + 2
+		var eoiEnd: I64 = -1
+		var inEntropy = false
+		for scan + 1 < n {
+			if !inEntropy {
+				if data[scan] != 0xFFu8 {
+					scan += 1
+					continue
+				}
+				let marker = data[scan + 1]
+				scan += 2
+				if marker == 0xFFu8 {
+					scan -= 1
+					continue
+				}
+				if marker == 0xD9u8 {
+					eoiEnd = scan
+					break
+				}
+				if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+					continue
+				}
+				if n - scan < 2 {
+					return .Err(VideoError.New(.Truncated, "truncated MJPEG marker segment"))
+				}
+				let segLen = ((data[scan] as I64) << 8) | (data[scan + 1] as I64)
+				if segLen < 2 || segLen > n - scan {
+					return .Err(VideoError.New(.Truncated, "invalid MJPEG marker segment length"))
+				}
+				scan += segLen
+				if marker == 0xDAu8 {
+					inEntropy = true
+				}
+			} else {
+				if data[scan] == 0xFFu8 {
+					let next = data[scan + 1]
+					if next == 0xD9u8 {
+						eoiEnd = scan + 2
+						break
+					}
+					if next == 0x00u8 || (next >= 0xD0u8 && next <= 0xD7u8) {
+						scan += 2
+						continue
+					}
+					if next == 0xFFu8 {
+						scan += 1
+						continue
+					}
+				}
+				scan += 1
+			}
+		}
+		if eoiEnd < 0 {
+			return .Err(VideoError.New(.Truncated, "MJPEG frame missing EOI marker"))
+		}
+		if eoiEnd - soi > limits.maxFrameBytes {
+			return .Err(VideoError.New(.LimitExceeded, "MJPEG frame exceeds limits.maxFrameBytes"))
+		}
+		let info = try ParseMjpegFrameInfo(data[soi..eoiEnd], limits)
+		spans.Push(MjpegFrameSpan{
+			start: soi
+			end: eoiEnd
+			width: info.0
+			height: info.1
+			components: info.2
+		})
+		pos = eoiEnd
+	}
+	.Ok(spans)
+}

@@ -1,0 +1,144 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBenchFrame(w: I64, h: I64) -> Yuv420pFrame {
+	let limits = VideoLimits.Default()
+	let f = match Yuv420pFrame.New(w, h, limits) {
+		.Ok(v) => v
+		.Err(e) => panic ("MakeBenchFrame failed: " + e.ToString())
+	}
+	var y: I64 = 0
+	for y < h {
+		var x: I64 = 0
+		for x < w {
+			f.y[y * w + x] = (x * 3 + y * 5 & 0xFF) as U8
+			x += 1
+		}
+		y += 1
+	}
+	let cw = f.ChromaWidth()
+	let ch = f.ChromaHeight()
+	var i: I64 = 0
+	for i < cw * ch {
+		f.u[i] = (96 + i % 64) as U8
+		f.v[i] = (160 - i % 64) as U8
+		i += 1
+	}
+	f
+}
+
+struct RgbaBufHolder {
+	buf: List[U8]
+}
+
+struct YuvBufHolder {
+	frame: Yuv420pFrame
+}
+
+@Bench
+fun BenchYuv420pToRgba1080p(b: ^testing.Bench) {
+	let frame = MakeBenchFrame(1920, 1080)
+	let holder = box RgbaBufHolder{ buf: List[U8].WithCapacity(1920 * 1080 * 4) }
+	b.SetBytes(1920 * 1080 * 4)
+	b.Iter { =>
+		match Yuv420pToRgbaInto(frame, .Bt601, var holder.buf) {
+			.Ok(_) => b.Keep(holder.buf[0])
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchRgbaToYuv420p1080p(b: ^testing.Bench) {
+	let frame = MakeBenchFrame(1920, 1080)
+	let rgba = match Yuv420pToRgba(frame, .Bt601) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let holder = match Yuv420pFrame.New(1920, 1080, VideoLimits.Default()) {
+		.Ok(v) => box YuvBufHolder{ frame: v }
+		.Err(_) => return
+	}
+	let slice = rgba.AsSlice()
+	b.SetBytes(1920 * 1080 * 4)
+	b.Iter { =>
+		match RgbaToYuv420pInto(slice, 1920, 1080, .Bt601, var holder.frame) {
+			.Ok(_) => b.Keep(holder.frame.y[0])
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchVp8Idct4x4Batch(b: ^testing.Bench) {
+	let coeffs: List[I64] = [32, -16, 8, -4, 12, 6, -3, 1, -4, 2, 0, 0, 1, 0, 0, 0]
+	let dst = AllocFilledU8(16, 128u8)
+	let slice = coeffs.AsSlice()
+	b.Iter { =>
+		var i: I64 = 0
+		for i < 256 {
+			fixed (slice, dst) {
+				unsafe Vp8Idct4x4AddPtr(slice.AsPtr(), dst.AsPtr(), 4)
+			}
+			i += 1
+		}
+		b.Keep(dst[0])
+	}
+}
+
+@Bench
+fun BenchVp8EncodeDecode128x96(b: ^testing.Bench) {
+	let limits = VideoLimits.Default()
+	let src = MakeBenchFrame(128, 96)
+	let opts = Vp8EncodeOptions{
+		quality: 80
+		loopFilterLevel: 12
+		loopFilterSharpness: 1
+		simpleFilter: false
+	}
+	b.SetBytes(128 * 96)
+	b.Iter { =>
+		match EncodeVp8Keyframe(src, opts, limits) {
+			.Ok(bit) => {
+				match DecodeVp8Keyframe(bit.AsSlice(), limits) {
+					.Ok(dec) => b.Keep(dec.y[0])
+					.Err(_) => b.Keep(0)
+				}
+			}
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchIvfRoundTrip10Frames(b: ^testing.Bench) {
+	let limits = VideoLimits.Default()
+	let hdr = IvfHeader{
+		version: 0
+		fourcc: .Vp8
+		width: 320
+		height: 240
+		timebaseDen: 30u32
+		timebaseNum: 1u32
+		frameCount: 10u32
+	}
+	let frames: List[IvfFrame] = []
+	var i: I64 = 0
+	for i < 10 {
+		frames.Push(IvfFrame{ pts: i as U64; data: AllocFilledU8(256, i as U8) })
+		i += 1
+	}
+	b.SetBytes(10 * 256)
+	b.Iter { =>
+		match EncodeIvf(hdr, frames, limits) {
+			.Ok(bytes) => {
+				match DecodeIvf(bytes.AsSlice(), limits) {
+					.Ok(ivf) => b.Keep(ivf.frames.Len())
+					.Err(_) => b.Keep(0)
+				}
+			}
+			.Err(_) => b.Keep(0)
+		}
+	}
+}

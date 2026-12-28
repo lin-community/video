@@ -1,0 +1,278 @@
+//! YUV4MPEG2 (`Y4M`) lossless planar video reader and writer (4:2:0 8-bit).
+
+/// Parsed `YUV4MPEG2` stream header.
+pub struct Y4mHeader {
+	pub width: I64
+	pub height: I64
+	pub fpsNum: I64
+	pub fpsDen: I64
+	pub interlace: U8
+	pub aspectNum: I64
+	pub aspectDen: I64
+	pub colorspace: String
+}
+
+/// Decoded Y4M file containing header metadata and planar YUV420p frames.
+pub struct Y4mFile {
+	pub header: Y4mHeader
+	pub frames: List[Yuv420pFrame]
+}
+
+fun ParsePositiveIntAscii(data: Slice[U8], start: I64, end: I64) -> ?I64 {
+	if start >= end {
+		return .None
+	}
+	var v: I64 = 0
+	var i = start
+	for i < end {
+		let b = data[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as I64
+		if v > (0x7FFFFFFF - d) / 10 {
+			return .None
+		}
+		v = v * 10 + d
+		i += 1
+	}
+	if v <= 0 {
+		return .None
+	}
+	.Some(v)
+}
+
+fun ParseRatioAscii(data: Slice[U8], start: I64, end: I64) -> ?struct(I64, I64) {
+	var colon: I64 = -1
+	var i = start
+	for i < end {
+		if data[i] == b':' {
+			colon = i
+			break
+		}
+		i += 1
+	}
+	if colon < 0 {
+		return .None
+	}
+	let num = match ParsePositiveIntAscii(data, start, colon) {
+		.Some(v) => v
+		.None => return .None
+	}
+	let den = match ParsePositiveIntAscii(data, colon + 1, end) {
+		.Some(v) => v
+		.None => return .None
+	}
+	.Some(.(num, den))
+}
+
+/// Parses a `YUV4MPEG2` header line and returns `(header, offsetAfterNewline)`.
+pub fun ParseY4mHeader(data: Slice[U8], limits: VideoLimits) -> struct(Y4mHeader, I64) ! VideoError {
+	let n = data.Len()
+	if n < 10 {
+		return .Err(VideoError.New(.Truncated, "Y4M header shorter than 10 bytes"))
+	}
+	if data[0] != b'Y' || data[1] != b'U' || data[2] != b'V' || data[3] != b'4' ||
+			data[4] != b'M' || data[5] != b'P' || data[6] != b'E' || data[7] != b'G' ||
+			data[8] != b'2' {
+		return .Err(VideoError.New(.InvalidHeader, "missing YUV4MPEG2 signature"))
+	}
+	var nl: I64 = -1
+	var i: I64 = 9
+	let maxHdr = if n < 4096 { n } else { 4096 }
+	for i < maxHdr {
+		if data[i] == b'\n' {
+			nl = i
+			break
+		}
+		i += 1
+	}
+	if nl < 0 {
+		return .Err(VideoError.New(.InvalidHeader, "missing newline terminating Y4M header"))
+	}
+
+	var width: I64 = 0
+	var height: I64 = 0
+	var fpsNum: I64 = 25
+	var fpsDen: I64 = 1
+	var interlace = b'p'
+	var aspectNum: I64 = 0
+	var aspectDen: I64 = 0
+	var colorspace = "420"
+
+	var pos: I64 = 9
+	for pos < nl {
+		for pos < nl && data[pos] == b' ' {
+			pos += 1
+		}
+		if pos >= nl {
+			break
+		}
+		var end = pos
+		for end < nl && data[end] != b' ' {
+			end += 1
+		}
+		let tag = data[pos]
+		if tag == b'W' {
+			width = match ParsePositiveIntAscii(data, pos + 1, end) {
+				.Some(v) => v
+				.None => return .Err(VideoError.New(.InvalidHeader, "invalid Y4M width field"))
+			}
+		} else if tag == b'H' {
+			height = match ParsePositiveIntAscii(data, pos + 1, end) {
+				.Some(v) => v
+				.None => return .Err(VideoError.New(.InvalidHeader, "invalid Y4M height field"))
+			}
+		} else if tag == b'F' {
+			let r = match ParseRatioAscii(data, pos + 1, end) {
+				.Some(v) => v
+				.None => return .Err(VideoError.New(.InvalidHeader, "invalid Y4M framerate field"))
+			}
+			fpsNum = r.0
+			fpsDen = r.1
+		} else if tag == b'I' && end - pos == 2 {
+			interlace = data[pos + 1]
+		} else if tag == b'A' {
+			if let .Some(r) = ParseRatioAscii(data, pos + 1, end) {
+				aspectNum = r.0
+				aspectDen = r.1
+			}
+		} else if tag == b'C' {
+			colorspace = String.FromBytes(data[pos + 1..end])
+		}
+		pos = end
+	}
+
+	try ValidateDimensions(width, height, limits)
+	if colorspace != "420" && colorspace != "420jpeg" && colorspace != "420mpeg2" &&
+			colorspace != "420paldv" && colorspace != "420p8" {
+		return .Err(VideoError.New(.Unsupported, "unsupported Y4M colorspace C${colorspace} (only 8-bit 4:2:0 supported)"))
+	}
+	.Ok(.(Y4mHeader{
+		width: width
+		height: height
+		fpsNum: fpsNum
+		fpsDen: fpsDen
+		interlace: interlace
+		aspectNum: aspectNum
+		aspectDen: aspectDen
+		colorspace: colorspace
+	}, nl + 1))
+}
+
+/// Decodes a `YUV4MPEG2` byte stream into header + `Yuv420pFrame` list.
+pub fun DecodeY4m(data: Slice[U8], limits: VideoLimits) -> Y4mFile ! VideoError {
+	if data.Len() > limits.maxTotalBytes {
+		return .Err(VideoError.New(.LimitExceeded, "Y4M input exceeds limits.maxTotalBytes"))
+	}
+	let parsed = try ParseY4mHeader(data, limits)
+	let hdr = parsed.0
+	var pos = parsed.1
+	let totalLen = data.Len()
+	let yLen = hdr.width * hdr.height
+	let cw = ChromaDim(hdr.width)
+	let ch = ChromaDim(hdr.height)
+	let uvLen = cw * ch
+	if yLen > limits.maxFrameBytes - uvLen * 2 {
+		return .Err(VideoError.New(.LimitExceeded, "Y4M frame byte size exceeds limits.maxFrameBytes"))
+	}
+	let frameBytes = yLen + uvLen * 2
+	let frames: List[Yuv420pFrame] = []
+
+	for pos < totalLen {
+		if frames.Len() >= limits.maxFrames {
+			return .Err(VideoError.New(.LimitExceeded, "Y4M frame count exceeds limits.maxFrames"))
+		}
+		if totalLen - pos < 6 {
+			return .Err(VideoError.New(.Truncated, "truncated Y4M FRAME marker"))
+		}
+		if data[pos] != b'F' || data[pos + 1] != b'R' || data[pos + 2] != b'A' ||
+				data[pos + 3] != b'M' || data[pos + 4] != b'E' {
+			return .Err(VideoError.New(.InvalidHeader, "expected Y4M FRAME marker"))
+		}
+		var nl: I64 = -1
+		var i = pos + 5
+		let maxLine = if totalLen < pos + 1024 {
+			totalLen
+		} else {
+			pos + 1024
+		}
+		for i < maxLine {
+			if data[i] == b'\n' {
+				nl = i
+				break
+			}
+			i += 1
+		}
+		if nl < 0 {
+			return .Err(VideoError.New(.InvalidHeader, "missing newline after Y4M FRAME marker"))
+		}
+		pos = nl + 1
+		if frameBytes > totalLen - pos {
+			return .Err(VideoError.New(.Truncated, "truncated Y4M frame pixel data"))
+		}
+		let y = List[U8].WithCapacity(yLen)
+		y.AppendSlice(data[pos..pos + yLen])
+		pos += yLen
+		let u = List[U8].WithCapacity(uvLen)
+		u.AppendSlice(data[pos..pos + uvLen])
+		pos += uvLen
+		let v = List[U8].WithCapacity(uvLen)
+		v.AppendSlice(data[pos..pos + uvLen])
+		pos += uvLen
+		frames.Push(Yuv420pFrame{
+			width: hdr.width
+			height: hdr.height
+			y: y
+			u: u
+			v: v
+		})
+	}
+	.Ok(Y4mFile{ header: hdr; frames: frames })
+}
+
+/// Encodes planar YUV420p frames into a standard `YUV4MPEG2` byte stream.
+pub fun EncodeY4m(header: Y4mHeader, frames: List[Yuv420pFrame], limits: VideoLimits) -> List[U8] ! VideoError {
+	try ValidateDimensions(header.width, header.height, limits)
+	if header.fpsNum <= 0 || header.fpsDen <= 0 {
+		return .Err(VideoError.New(.InvalidArgument, "Y4M framerate must be positive"))
+	}
+	if frames.Len() > limits.maxFrames {
+		return .Err(VideoError.New(.LimitExceeded, "frame count exceeds limits.maxFrames"))
+	}
+	let cs = if header.colorspace.Len() > 0 {
+		header.colorspace
+	} else {
+		"420"
+	}
+	let il = if header.interlace == 0u8 {
+		b'p'
+	} else {
+		header.interlace
+	}
+	var hdrLine = "YUV4MPEG2 W${header.width} H${header.height} F${header.fpsNum}:${header.fpsDen} I" +
+		String.FromBytes([il]) + " C${cs}\n"
+	if header.aspectNum > 0 && header.aspectDen > 0 {
+		hdrLine = "YUV4MPEG2 W${header.width} H${header.height} F${header.fpsNum}:${header.fpsDen} I" +
+			String.FromBytes([il]) + " A${header.aspectNum}:${header.aspectDen} C${cs}\n"
+	}
+	let yLen = header.width * header.height
+	let uvLen = ChromaDim(header.width) * ChromaDim(header.height)
+	let frameBytes = yLen + uvLen * 2
+	let out = List[U8].WithCapacity(hdrLine.Len() + frames.Len() * (6 + frameBytes))
+	out.AppendSlice(hdrLine.Bytes())
+	let frameTag = "FRAME\n".Bytes()
+	var i: I64 = 0
+	for i < frames.Len() {
+		let f = frames[i]
+		if !f.IsValid() || f.width != header.width || f.height != header.height {
+			return .Err(VideoError.New(.InvalidArgument, "Y4M frame ${i} dimensions mismatch header"))
+		}
+		out.AppendSlice(frameTag)
+		out.AppendSlice(f.y.AsSlice())
+		out.AppendSlice(f.u.AsSlice())
+		out.AppendSlice(f.v.AsSlice())
+		i += 1
+	}
+	.Ok(out)
+}

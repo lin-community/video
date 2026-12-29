@@ -2,17 +2,17 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin, zero-dependency video codec core (`lin-community/video`). Portable across native, `x86_64-linux`, and `wasm32-wasi` with zero FFI.
+Pure-Lin, zero-dependency video codec core (`lin-community/video`). Portable across native, `x86_64-linux`, `x86_64-windows`, and `wasm32-wasi` with zero FFI.
 
 ## Requirements
 
-- Lin `>= 0.22.0`
+- Lin `>= 0.22.0-rc.1`
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/video" = "0.1.0"
+"lin-community/video" = "0.1.1"
 ```
 
 ## Implemented Features
@@ -23,8 +23,8 @@ Pure-Lin, zero-dependency video codec core (`lin-community/video`). Portable acr
   - **MJPEG** sequence frame splitter (`SplitMjpegFrames`) and baseline SOF0/SOF1/SOF2 metadata parser (`ParseMjpegFrameInfo`) handling byte-stuffed `0xFF 0x00` entropy scans.
 - **Color Conversion (`@NoGC`)**:
   - `Yuv420pToRgbaInto` / `Yuv420pToRgba` and `RgbaToYuv420pInto` / `RgbaToYuv420p` for limited-range **BT.601** and **BT.709**.
-- **RFC 6386 VP8 Intra (I-Frame) & Inter (P-Frame) Codec**:
-  - Exact §7 Boolean arithmetic encoder/decoder (`Vp8BoolEncoder`, `Vp8BoolDecoder`) with explicit carry propagation and truncation detection.
+- **VP8 Intra (I-Frame) & Inter (P-Frame) Codec**:
+  - Exact RFC 6386 §7 Boolean arithmetic encoder/decoder (`Vp8BoolEncoder`, `Vp8BoolDecoder`) with explicit carry propagation and truncation detection.
   - Exact §14.1 dequantization tables (`dc_qlookup`, `ac_qlookup`), §14.3/14.4 integer 4×4 **IDCT/FDCT** & **WHT/IWHT**, §12 16×16/8×8 (`DC`/`V`/`H`/`TM`) and all 10 4×4 (`B_DC..B_HU`) intra predictors, and §15 **Normal / Simple** deblocking loop filters.
   - **Keyframe codec**: `ParseVp8FrameTag`, `EncodeVp8Keyframe`, `DecodeVp8Keyframe`.
   - **Inter-frame (P-Frame) GOP codec (`src/vp8_inter.lin`, 100% safe pure Lin)**: `Vp8Encoder`, `Vp8Decoder`, `ParseVp8InterHeader` with `lastFrame`/`goldenFrame` reference buffers, bounded `16×16` macroblock motion estimation & compensation (ME/MC), per-MB skip flags, per-block EOB-gated residual coding, deadzone quantization, and strict truncation/OOB defenses.
@@ -35,9 +35,19 @@ Pure-Lin, zero-dependency video codec core (`lin-community/video`). Portable acr
   - Bit-level reader/writer (`H264BitReader`, `H264BitWriter`) with overflow-capped Exp-Golomb `ue(v)` / `se(v)` (`leadingZeros <= 31`).
   - Full Baseline & High Profile **SPS** (`ParseH264Sps`: profile/level/bit-depth/scaling-list/frame-cropping display dimensions), **PPS** (`ParseH264Pps`), and IDR / non-IDR **Slice Header** (`ParseH264SliceHeader`) parsers with anti-bomb limits.
 
-## Honest Scope & Roadmap
+## Real VP8 Interop Scope vs Bitstream Decode Boundaries
 
-- External `libvpx`/`ffmpeg` VP8 bitstream interoperability (full §13.5 1,056-entry default coefficient probability tree, segmentation, and multi-partition token decoding) and full H.264/HEVC/AV1 macroblock pixel decoding remain future milestones.
+To avoid ambiguity for production users, the exact wire compatibility boundaries of `v0.1.x` are:
+
+| Area | Wire Compatibility | Explicit Boundary / Fail-Closed Behavior |
+| --- | --- | --- |
+| **IVF (`DKIF`) & Y4M (`YUV4MPEG2`) & MJPEG** | Fully interoperable with `ffmpeg` / `libvpx` / standard tools | Enforces `VideoLimits` (`maxWidth`, `maxHeight`, `maxPixels`, `maxFrames`, `maxFrameBytes`, `maxTotalBytes`); rejects truncated/oversized inputs cleanly. |
+| **VP8 Frame Tag, Header, DSP & Bool Coder** | Exact RFC 6386 §7 / §9.1 / §12 / §14 / §15 math and header framing (`ParseVp8FrameTag`, `ParseVp8InterHeader`) | Validates start code `0x9D 0x01 0x2A`, 14-bit dimensions, partition-0 bounds, and token truncation (`Vp8BoolDecoder.IsTruncated()`). |
+| **VP8 Token / Mode Partition Coding** | **Self-consistent** (`EncodeVp8Keyframe`/`Vp8Encoder` ↔ `DecodeVp8Keyframe`/`Vp8Decoder`) — **NOT `libvpx`/`ffmpeg` §13.5 bitstream-interoperable** | Uses simplified signed-magnitude coefficient coding and single token partition (`log2_nbr_of_dct_partitions == 0`). External bitstreams using `segmentation_enabled = 1` or multi-partition token streams (`log2_nbr_of_dct_partitions > 0`) fail closed with `VideoErrorKind.Unsupported`. |
+| **H.264 / AVC Annex-B** | Interoperable Annex-B NAL / RBSP / SPS / PPS / Slice header parser & packetizer | Header/container parsing & packetization only; macroblock CABAC/CAVLC pixel decoding is out of scope for `v0.1.x`. |
+
+### Roadmap
+- Full external `libvpx`/`ffmpeg` VP8 bitstream interoperability (RFC 6386 §13.5 1,056-entry default coefficient probability tree, segmentation, and multi-partition token decoding) and full H.264/HEVC/AV1 pixel decoding remain future milestones.
 
 ## License
 

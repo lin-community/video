@@ -110,6 +110,9 @@ pub fun EncodeIvf(header: IvfHeader, frames: List[IvfFrame], limits: VideoLimits
 	if frames.Len() > limits.maxFrames {
 		return .Err(VideoError.New(.LimitExceeded, "frame count exceeds limits.maxFrames"))
 	}
+	if IVF_HEADER_SIZE > limits.maxTotalBytes {
+		return .Err(VideoError.New(.LimitExceeded, "encoded IVF exceeds limits.maxTotalBytes"))
+	}
 	var totalBytes = IVF_HEADER_SIZE
 	var i: I64 = 0
 	for i < frames.Len() {

@@ -425,3 +425,300 @@ fun TestVp8KeyframeEncodeDecodeAndLoopFilter(t: ^testing.Test) {
 		}
 	}
 }
+
+fun BuildSyntheticVp8KeyframeHeader(w: I64, h: I64, segEnabled: Bool, log2Parts: U32) -> List[U8] {
+	var hdrEnc = Vp8BoolEncoder.New(64)
+	hdrEnc.WriteFlag(false) // color_space
+	hdrEnc.WriteFlag(false) // clamping
+	hdrEnc.WriteFlag(segEnabled) // segmentation_enabled
+	hdrEnc.WriteFlag(false) // simple_filter
+	hdrEnc.WriteLiteral(0u32, 6) // loop_filter_level
+	hdrEnc.WriteLiteral(0u32, 3) // sharpness
+	hdrEnc.WriteFlag(false) // lf_adj
+	hdrEnc.WriteLiteral(log2Parts, 2) // log2_nbr_of_dct_partitions
+	hdrEnc.WriteLiteral(20u32, 7) // baseQ
+	hdrEnc.WriteFlag(false)
+	hdrEnc.WriteFlag(false)
+	hdrEnc.WriteFlag(false)
+	hdrEnc.WriteFlag(false)
+	hdrEnc.WriteFlag(false)
+	hdrEnc.WriteFlag(false)
+	hdrEnc.WriteFlag(false)
+	let part0 = hdrEnc.Finish()
+	let out = List[U8].WithCapacity(10 + part0.Len() + 4)
+	let tag = (1 << 4) | (part0.Len() << 5)
+	out.Push((tag & 0xFF) as U8)
+	out.Push(((tag >> 8) & 0xFF) as U8)
+	out.Push(((tag >> 16) & 0xFF) as U8)
+	out.Push(0x9Du8)
+	out.Push(0x01u8)
+	out.Push(0x2Au8)
+	out.Push((w & 0xFF) as U8)
+	out.Push(((w >> 8) & 0x3F) as U8)
+	out.Push((h & 0xFF) as U8)
+	out.Push(((h >> 8) & 0x3F) as U8)
+	out.AppendSlice(part0.AsSlice())
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out
+}
+
+@Test
+fun TestVersionAndVp8KeyframeTruncationAndUnsupportedBoundaries(t: ^testing.Test) {
+	t.Equal(VERSION, "0.1.1")
+	let limits = VideoLimits.Default()
+	let src = MakeTestGradientFrame(32, 32)
+	let bit = match EncodeVp8Keyframe(src, Vp8EncodeOptions.Default(), limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let hdr = match ParseVp8FrameTag(bit.AsSlice(), limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let part0End = hdr.payloadOffset + hdr.firstPartitionLen
+
+	// Truncating inside partition 0 or inside token partition MUST return .Truncated (never silent garbage)
+	let cutPoints: List[I64] = [
+		0,
+		3,
+		9,
+		part0End - 1,
+		part0End,
+		part0End + 1,
+		part0End + 4,
+		part0End + (bit.Len() - part0End) / 2,
+	]
+	for cut in cutPoints {
+		if cut >= 0 && cut < bit.Len() {
+			match DecodeVp8Keyframe(bit.AsSlice()[0..cut], limits) {
+				.Ok(_) => t.Fail("truncated VP8 keyframe unexpectedly succeeded at cut=${cut}/${bit.Len()}")
+				.Err(e) => match e.kind {
+					.Truncated => {}
+					_ => t.Fail("expected .Truncated at cut=${cut}, got: " + e.ToString())
+				}
+			}
+		}
+	}
+
+	// Oversized keyframe against maxFrameBytes fails closed with .LimitExceeded
+	let tight = VideoLimits{ maxFrameBytes: bit.Len() - 1 }
+	match DecodeVp8Keyframe(bit.AsSlice(), tight) {
+		.Ok(_) => t.Fail("expected LimitExceeded for oversized keyframe")
+		.Err(e) => match e.kind {
+			.LimitExceeded => {}
+			_ => t.Fail("expected .LimitExceeded, got: " + e.ToString())
+		}
+	}
+
+	// External libvpx-style segmentation=1 and multi-partition log2Parts>0 fail closed with .Unsupported
+	let segFrame = BuildSyntheticVp8KeyframeHeader(16, 16, true, 0u32)
+	match DecodeVp8Keyframe(segFrame.AsSlice(), limits) {
+		.Ok(_) => t.Fail("expected Unsupported for segmentation=1")
+		.Err(e) => match e.kind {
+			.Unsupported => {}
+			_ => t.Fail("expected .Unsupported for segmentation, got: " + e.ToString())
+		}
+	}
+	let multiPartFrame = BuildSyntheticVp8KeyframeHeader(16, 16, false, 1u32)
+	match DecodeVp8Keyframe(multiPartFrame.AsSlice(), limits) {
+		.Ok(_) => t.Fail("expected Unsupported for multi-partition VP8")
+		.Err(e) => match e.kind {
+			.Unsupported => {}
+			_ => t.Fail("expected .Unsupported for multi-partition, got: " + e.ToString())
+		}
+	}
+
+	// Deterministic corruption fuzz across 32 mutated copies: zero panics
+	var rng: U64 = 0xCAFE123456789ABCu64
+	var trial: I64 = 0
+	for trial < 32 {
+		let mutBuf = List[U8].WithCapacity(bit.Len())
+		mutBuf.AppendSlice(bit.AsSlice())
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		let pos = (rng % mutBuf.Len() as U64) as I64
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		mutBuf[pos] = mutBuf[pos] ^ (((rng & 0xFFu64) as U8) | 1u8)
+		match DecodeVp8Keyframe(mutBuf.AsSlice(), limits) {
+			.Ok(fr) => t.Assert(fr.IsValid(), "decoded frame must always have valid plane sizes")
+			.Err(_) => {}
+		}
+		trial += 1
+	}
+}
+
+@Test
+fun TestVp8InterframeAndContainerLimitBoundaries(t: ^testing.Test) {
+	let limits = VideoLimits.Default()
+	let f0 = MakeTestGradientFrame(32, 32)
+	let f1 = MakeTestGradientFrame(32, 32)
+	f1.y[0] = 250u8
+	f1.y[33] = 10u8
+
+	var enc = match Vp8Encoder.New(32, 32, Vp8InterOptions.Default(), limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let kf = match enc.EncodeFrame(f0) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pf = match enc.EncodeFrame(f1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Decoding P-frame before keyframe must fail with .InvalidHeader
+	var freshDec = Vp8Decoder.New(limits)
+	match freshDec.DecodeFrame(pf.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidHeader for P-frame without reference")
+		.Err(e) => match e.kind {
+			.InvalidHeader => {}
+			_ => t.Fail("expected .InvalidHeader, got: " + e.ToString())
+		}
+	}
+
+	// Load valid keyframe, then verify P-frame truncations fail cleanly
+	_ = match freshDec.DecodeFrame(kf.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	for cut in [0, 1, 2, 3, 5, pf.Len() / 2] {
+		if cut < pf.Len() {
+			match freshDec.DecodeFrame(pf.AsSlice()[0..cut]) {
+				.Ok(_) => t.Fail("truncated P-frame unexpectedly succeeded at cut=${cut}")
+				.Err(_) => {}
+			}
+		}
+	}
+
+	// IVF and Y4M encoder maxTotalBytes & maxFrameBytes guards
+	let ivfHdr = IvfHeader{
+		version: 0
+		fourcc: .Vp8
+		width: 32
+		height: 32
+		timebaseDen: 30u32
+		timebaseNum: 1u32
+		frameCount: 0u32
+	}
+	match EncodeIvf(ivfHdr, [], VideoLimits{ maxTotalBytes: 16 }) {
+		.Ok(_) => t.Fail("expected LimitExceeded when IVF header exceeds maxTotalBytes")
+		.Err(e) => match e.kind {
+			.LimitExceeded => {}
+			_ => t.Fail("expected .LimitExceeded, got: " + e.ToString())
+		}
+	}
+
+	let y4mHdr = Y4mHeader{
+		width: 32
+		height: 32
+		fpsNum: 30
+		fpsDen: 1
+		interlace: b'p'
+		aspectNum: 1
+		aspectDen: 1
+		colorspace: "420"
+	}
+	match EncodeY4m(y4mHdr, [f0], VideoLimits{ maxFrameBytes: 64 }) {
+		.Ok(_) => t.Fail("expected LimitExceeded when Y4M frame exceeds maxFrameBytes")
+		.Err(e) => match e.kind {
+			.LimitExceeded => {}
+			_ => t.Fail("expected .LimitExceeded, got: " + e.ToString())
+		}
+	}
+	match EncodeY4m(y4mHdr, [f0], VideoLimits{ maxTotalBytes: 512 }) {
+		.Ok(_) => t.Fail("expected LimitExceeded when Y4M total exceeds maxTotalBytes")
+		.Err(e) => match e.kind {
+			.LimitExceeded => {}
+			_ => t.Fail("expected .LimitExceeded, got: " + e.ToString())
+		}
+	}
+
+	// MJPEG malformed markers (missing SOI, truncated segment, invalid segLen=1)
+	match ParseMjpegFrameInfo([0x00u8, 0x00u8, 0x00u8, 0x00u8].AsSlice(), limits) {
+		.Ok(_) => t.Fail("expected InvalidHeader for missing SOI")
+		.Err(e) => match e.kind {
+			.InvalidHeader => {}
+			_ => t.Fail("expected .InvalidHeader, got: " + e.ToString())
+		}
+	}
+	match SplitMjpegFrames([0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x01u8].AsSlice(), limits) {
+		.Ok(_) => t.Fail("expected Truncated for invalid JPEG segLen=1")
+		.Err(e) => match e.kind {
+			.Truncated => {}
+			_ => t.Fail("expected .Truncated, got: " + e.ToString())
+		}
+	}
+}
+
+fun VideoCodecWorker(salt: I64) -> Bool {
+	let limits = VideoLimits.Default()
+	let f0 = MakeTestGradientFrame(32, 32)
+	let f1 = MakeTestGradientFrame(32, 32)
+	f1.y[salt % f1.y.Len()] = ClampByte(120 + salt * 13)
+
+	var enc = match Vp8Encoder.New(32, 32, Vp8InterOptions.Default(), limits) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	var dec = Vp8Decoder.New(limits)
+	let kBytes = match enc.EncodeFrame(f0) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	let pBytes = match enc.EncodeFrame(f1) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	let d0 = match dec.DecodeFrame(kBytes.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	let d1 = match dec.DecodeFrame(pBytes.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	if !d0.IsValid() || !d1.IsValid() {
+		return false
+	}
+	match Yuv420pToRgba(d1, .Bt709) {
+		.Ok(rgba) => rgba.Len() == 32 * 32 * 4
+		.Err(_) => false
+	}
+}
+
+@Test
+fun TestConcurrentVideoEncodeDecodeRace(t: ^testing.Test) {
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		tasks.Push(spawn VideoCodecWorker(w + 1))
+		w += 1
+	}
+	var i: I64 = 0
+	for i < tasks.Len() {
+		t.Assert(tasks[i].Join(), "concurrent video worker " + i.ToString())
+		i += 1
+	}
+}

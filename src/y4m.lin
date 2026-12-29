@@ -258,8 +258,16 @@ pub fun EncodeY4m(header: Y4mHeader, frames: List[Yuv420pFrame], limits: VideoLi
 	}
 	let yLen = header.width * header.height
 	let uvLen = ChromaDim(header.width) * ChromaDim(header.height)
+	if yLen > limits.maxFrameBytes - uvLen * 2 {
+		return .Err(VideoError.New(.LimitExceeded, "Y4M frame byte size exceeds limits.maxFrameBytes"))
+	}
 	let frameBytes = yLen + uvLen * 2
-	let out = List[U8].WithCapacity(hdrLine.Len() + frames.Len() * (6 + frameBytes))
+	let perFrameTotal = 6 + frameBytes
+	if hdrLine.Len() > limits.maxTotalBytes ||
+			(frames.Len() > 0 && perFrameTotal > (limits.maxTotalBytes - hdrLine.Len()) / frames.Len()) {
+		return .Err(VideoError.New(.LimitExceeded, "encoded Y4M exceeds limits.maxTotalBytes"))
+	}
+	let out = List[U8].WithCapacity(hdrLine.Len() + frames.Len() * perFrameTotal)
 	out.AppendSlice(hdrLine.Bytes())
 	let frameTag = "FRAME\n".Bytes()
 	var i: I64 = 0

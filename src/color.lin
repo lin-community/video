@@ -91,6 +91,7 @@ unsafe fun Yuv420pToRgbaKernelPtr(
 	bU: I64,
 	_bV: I64,
 ) {
+	// SAFETY: caller pins all plane buffers and guarantees lengths >= w*h (Y), cw*ch (U/V), and w*h*4 (RGBA).
 	unsafe {
 		var row: I64 = 0
 		for row < h {
@@ -268,6 +269,7 @@ unsafe fun RgbaToYuv420pKernelPtr(
 	vG: I64,
 	vB: I64,
 ) {
+	// SAFETY: caller pins all plane buffers and guarantees lengths >= w*h*4 (RGBA), w*h (Y), and cw*ch (U/V).
 	unsafe {
 		let stride = w * 4
 		var row: I64 = 0

@@ -297,6 +297,9 @@ pub fun EncodeVp8Keyframe(frame: Yuv420pFrame, opts: Vp8EncodeOptions, limits: V
 
 /// Decodes a VP8 keyframe (encoded by `EncodeVp8Keyframe`) into a `Yuv420pFrame`.
 pub fun DecodeVp8Keyframe(data: Slice[U8], limits: VideoLimits) -> Yuv420pFrame ! VideoError {
+	if data.Len() > limits.maxFrameBytes {
+		return .Err(VideoError.New(.LimitExceeded, "VP8 keyframe exceeds limits.maxFrameBytes"))
+	}
 	let hdr = try ParseVp8FrameTag(data, limits)
 	if !hdr.isKeyframe {
 		return .Err(VideoError.New(.Unsupported, "only VP8 keyframes (intra frames) are supported"))
@@ -332,6 +335,12 @@ pub fun DecodeVp8Keyframe(data: Slice[U8], limits: VideoLimits) -> Yuv420pFrame 
 	let log2Parts = hdrDec.ReadLiteral(2) as I64
 	if log2Parts > 3 || (1 << log2Parts) > limits.maxPartitions {
 		return .Err(VideoError.New(.LimitExceeded, "VP8 token partition count exceeds limit"))
+	}
+	if log2Parts > 0 {
+		return .Err(VideoError.New(
+			.Unsupported,
+			"VP8 multi-partition token streams (log2_nbr_of_dct_partitions > 0) are not supported",
+		))
 	}
 	let baseQ = hdrDec.ReadLiteral(7) as I64
 	let y1DcDelta = if hdrDec.ReadFlag() {
@@ -409,6 +418,9 @@ pub fun DecodeVp8Keyframe(data: Slice[U8], limits: VideoLimits) -> Yuv420pFrame 
 			DecodeLumaMb(yRec, pw, yOff, yMode, hasAbove, hasLeft, y1DcQ, y1AcQ, y2DcQ, y2AcQ, var tokDec)
 			DecodeChromaMb(uRec, pcw, uvOff, uvMode, hasAbove, hasLeft, uvDcQ, uvAcQ, var tokDec)
 			DecodeChromaMb(vRec, pcw, uvOff, uvMode, hasAbove, hasLeft, uvDcQ, uvAcQ, var tokDec)
+			if tokDec.IsTruncated() {
+				return .Err(VideoError.New(.Truncated, "VP8 keyframe token partition truncated at MB (${mx},${my})"))
+			}
 			mx += 1
 		}
 		my += 1

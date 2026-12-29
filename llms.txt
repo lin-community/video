@@ -1,0 +1,15 @@
+# lin-community/video
+
+Zero-dependency pure-Lin video codec core (`v0.1.1`, `Lin >= 0.22.0-rc.1`).
+
+## Key Public API (`import video`)
+- `VERSION: String` (`"0.1.1"`)
+- Limits & Errors: `VideoLimits`, `VideoError`, `VideoErrorKind`, `FourCC`, `ColorSpace`, `Yuv420pFrame`
+- Containers: `ParseIvfHeader`, `DecodeIvf`, `EncodeIvf`, `ParseY4mHeader`, `DecodeY4m`, `EncodeY4m`, `ParseMjpegFrameInfo`, `SplitMjpegFrames`
+- Color (`@NoGC`): `Yuv420pToRgba`, `Yuv420pToRgbaInto`, `RgbaToYuv420p`, `RgbaToYuv420pInto` (BT.601 / BT.709)
+- VP8 (self-consistent simplified token coding; fail-closed `.Unsupported` on segmentation or `log2_nbr_of_dct_partitions > 0`):
+  - `Vp8BoolEncoder`, `Vp8BoolDecoder` (RFC 6386 §7)
+  - `ParseVp8FrameTag`, `EncodeVp8Keyframe`, `DecodeVp8Keyframe`
+  - `ParseVp8InterHeader`, `Vp8Encoder`, `Vp8Decoder`, `Vp8InterOptions`, `Vp8EncodeStats`
+- H.264 Annex-B parser/packetizer (no pixel decoder):
+  - `SplitAnnexBNalus`, `PackAnnexBNalus`, `BuildH264NaluFromRbsp`, `AddEmulationPrevention`, `RemoveEmulationPrevention`, `H264BitReader`, `H264BitWriter`, `ParseH264Sps`, `ParseH264Pps`, `ParseH264SliceHeader`

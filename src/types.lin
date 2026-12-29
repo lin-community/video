@@ -1,5 +1,8 @@
 //! Pure-Lin video codec core types, error definitions, and anti-DoS resource limits.
 
+/// Package version synchronized with `lin.toml`.
+pub const VERSION: String = "0.1.1"
+
 /// Error category returned by `video` container, color, and codec operations.
 pub enum VideoErrorKind {
 	InvalidArgument

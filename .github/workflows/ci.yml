@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "0.22.0-rc.1"
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Configure LF checkout (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install Lin (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="${LIN_VERSION}" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
+
+      - name: Install Lin (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Add-Content -Path $env:GITHUB_ENV -Value "LIN_HOME=$HOME\.lin"
+
+      - name: Verify Lin version
+        run: lin --version
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Type check
+        run: lin check --deny-warnings --include-tests .
+
+      - name: Cross-target check
+        if: runner.os == 'Linux'
+        run: |
+          lin check --target x86_64-linux --deny-warnings .
+          lin check --target x86_64-windows --deny-warnings .
+          lin check --target wasm32-wasi --deny-warnings .
+
+      - name: Run tests
+        run: lin test --no-cache -v .
+
+      - name: Run tests with race detector
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race -v .
+
+      - name: Pure-Lin boundary and SAFETY scan
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if grep -rnE 'import (std|core)\.ffi|@Extern|@Link' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin'; then
+            echo "non-test source violates pure-Lin boundary"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          missing = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              for i, line in enumerate(lines):
+                  s = line.strip()
+                  if s.startswith("//"):
+                      continue
+                  if re.search(r"\bunsafe\b", line):
+                      ctx = "\n".join(lines[max(0, i - 3):i + 1])
+                      if "SAFETY:" not in ctx:
+                          missing.append(f"{p}:{i + 1}: {s}")
+          if missing:
+              print("ERROR: unsafe usage missing // SAFETY: comment:")
+              for m in missing:
+                  print(" ", m)
+              sys.exit(1)
+          print("All non-test unsafe usages annotated with // SAFETY:.")
+          PY

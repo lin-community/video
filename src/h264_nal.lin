@@ -1,0 +1,810 @@
+//! H.264 / AVC (ISO/IEC 14496-10) Annex-B bitstream splitter, packetizer, emulation-prevention
+//! codec (`0x03`), Exp-Golomb (`ue(v)`/`se(v)`), and SPS/PPS/Slice header parsers (100% pure safe Lin).
+
+// H.264 NAL unit types (Table 7-1).
+pub const H264_NAL_SLICE: U8 = 1u8
+pub const H264_NAL_DPA: U8 = 2u8
+pub const H264_NAL_DPB: U8 = 3u8
+pub const H264_NAL_DPC: U8 = 4u8
+pub const H264_NAL_IDR: U8 = 5u8
+pub const H264_NAL_SEI: U8 = 6u8
+pub const H264_NAL_SPS: U8 = 7u8
+pub const H264_NAL_PPS: U8 = 8u8
+pub const H264_NAL_AUD: U8 = 9u8
+
+// Normalized H.264 slice types (`slice_type % 5`, Table 7-6).
+pub const H264_SLICE_P: I64 = 0
+pub const H264_SLICE_B: I64 = 1
+pub const H264_SLICE_I: I64 = 2
+pub const H264_SLICE_SP: I64 = 3
+pub const H264_SLICE_SI: I64 = 4
+
+const MAX_H264_NALUS: I64 = 65536
+const MAX_H264_EXP_GOLOMB_ZEROS: I64 = 31
+const MAX_H264_REF_OFFSET_CYCLE: I64 = 256
+const MAX_H264_SPS_ID: I64 = 31
+const MAX_H264_PPS_ID: I64 = 255
+const MAX_H264_SLICE_GROUPS: I64 = 8
+
+/// One Annex-B H.264 NAL unit (EBSP payload including the 1-byte NAL header).
+pub struct H264Nalu {
+	pub forbiddenZeroBit: Bool
+	pub nalRefIdc: U8
+	pub nalUnitType: U8
+	pub startCodeLen: I64
+	pub ebsp: List[U8]
+}
+
+/// Bit-level MSB-first reader supporting fixed-width reads and Exp-Golomb `ue(v)` / `se(v)`.
+pub struct H264BitReader {
+	data: Slice[U8]
+	bytePos: I64
+	bitPos: I64
+}
+
+def H264BitReader {
+	/// Creates a bit reader over `data`.
+	pub fun New(data: Slice[U8]) -> H264BitReader {
+		H264BitReader{ data: data; bytePos: 0; bitPos: 0 }
+	}
+
+	/// Returns the number of unread bits remaining in the buffer.
+	pub fun BitsRemaining(self) -> I64 {
+		let n = self.data.Len()
+		if self.bytePos >= n {
+			return 0
+		}
+		(n - self.bytePos) * 8 - self.bitPos
+	}
+
+	/// Reads a single bit (`0u8` or `1u8`), returning `.Truncated` at EOF.
+	pub fun ReadBit(var self) -> U8 ! VideoError {
+		if self.bytePos >= self.data.Len() {
+			return .Err(VideoError.New(.Truncated, "H.264 bitstream truncated"))
+		}
+		let shift = (7 - self.bitPos) as U8
+		let bit = (self.data[self.bytePos] >> shift) & 1u8
+		self.bitPos += 1
+		if self.bitPos == 8 {
+			self.bitPos = 0
+			self.bytePos += 1
+		}
+		.Ok(bit)
+	}
+
+	/// Reads a single boolean flag bit.
+	pub fun ReadFlag(var self) -> Bool ! VideoError {
+		let b = try self.ReadBit()
+		.Ok(b != 0u8)
+	}
+
+	/// Reads `n` bits (`0 <= n <= 32`) MSB-first into a `U64`.
+	pub fun ReadBits(var self, n: I64) -> U64 ! VideoError {
+		if n < 0 || n > 32 {
+			return .Err(VideoError.New(.InvalidArgument, "H.264 ReadBits width must be 0..=32"))
+		}
+		if n == 0 {
+			return .Ok(0u64)
+		}
+		if self.BitsRemaining() < n {
+			return .Err(VideoError.New(.Truncated, "H.264 bitstream shorter than ${n} bits"))
+		}
+		var out: U64 = 0u64
+		var i: I64 = 0
+		for i < n {
+			let bit = try self.ReadBit()
+			out = (out << 1u64) | (bit as U64)
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Reads an unsigned 0th-order Exp-Golomb code `ue(v)` with strict leading-zero cap (`<= 31`).
+	pub fun ReadUe(var self) -> U64 ! VideoError {
+		var zeros: I64 = 0
+		for true {
+			let bit = try self.ReadBit()
+			if bit != 0u8 {
+				break
+			}
+			zeros += 1
+			if zeros > MAX_H264_EXP_GOLOMB_ZEROS {
+				return .Err(VideoError.New(.CorruptBitstream, "H.264 ue(v) leading zero count exceeds 31"))
+			}
+		}
+		if zeros == 0 {
+			return .Ok(0u64)
+		}
+		let suffix = try self.ReadBits(zeros)
+		let base = (1u64 << (zeros as U64)) - 1u64
+		.Ok(base + suffix)
+	}
+
+	/// Reads a signed 0th-order Exp-Golomb code `se(v)` per ISO 14496-10 §9.1.1.
+	pub fun ReadSe(var self) -> I64 ! VideoError {
+		let code = try self.ReadUe()
+		if code == 0u64 {
+			return .Ok(0)
+		}
+		if (code & 1u64) != 0u64 {
+			.Ok(((code + 1u64) >> 1u64) as I64)
+		} else {
+			.Ok(-((code >> 1u64) as I64))
+		}
+	}
+}
+
+/// Bit-level MSB-first writer for constructing RBSP payloads (`ue(v)` / `se(v)` / fixed-width bits).
+pub struct H264BitWriter {
+	out: List[U8]
+	curByte: U8
+	bitCount: I64
+}
+
+def H264BitWriter {
+	/// Creates a new empty `H264BitWriter`.
+	pub fun New() -> H264BitWriter {
+		H264BitWriter{ out: List[U8].WithCapacity(32); curByte: 0u8; bitCount: 0 }
+	}
+
+	/// Appends a single bit.
+	pub fun WriteBit(var self, bit: Bool) {
+		self.curByte = (self.curByte << 1u8) | (if bit { 1u8 } else { 0u8 })
+		self.bitCount += 1
+		if self.bitCount == 8 {
+			self.out.Push(self.curByte)
+			self.curByte = 0u8
+			self.bitCount = 0
+		}
+	}
+
+	/// Appends the lowest `n` bits (`0 <= n <= 32`) of `val` MSB-first.
+	pub fun WriteBits(var self, val: U64, n: I64) {
+		var i = n - 1
+		for i >= 0 {
+			let bit = ((val >> (i as U64)) & 1u64) != 0u64
+			self.WriteBit(bit)
+			i -= 1
+		}
+	}
+
+	/// Appends an unsigned Exp-Golomb code `ue(v)` (valid up to `0xFFFFFFFE`).
+	pub fun WriteUe(var self, val: U64) {
+		let code = val + 1u64
+		var bits: I64 = 0
+		var tmp = code
+		for tmp > 1u64 {
+			tmp = tmp >> 1u64
+			bits += 1
+		}
+		var i: I64 = 0
+		for i < bits {
+			self.WriteBit(false)
+			i += 1
+		}
+		self.WriteBits(code, bits + 1)
+	}
+
+	/// Appends a signed Exp-Golomb code `se(v)`.
+	pub fun WriteSe(var self, val: I64) {
+		let code: U64 = if val <= 0 {
+			-val as U64 * 2u64
+		} else {
+			val as U64 * 2u64 - 1u64
+		}
+		self.WriteUe(code)
+	}
+
+	/// Writes RBSP trailing stop bit (`1`) plus zero alignment bits and returns the finished RBSP bytes.
+	pub fun FinishRbsp(var self) -> List[U8] {
+		self.WriteBit(true)
+		for self.bitCount != 0 {
+			self.WriteBit(false)
+		}
+		self.out
+	}
+}
+
+/// Parsed H.264 Sequence Parameter Set (SPS, ISO 14496-10 §7.3.2.1.1).
+pub struct H264Sps {
+	pub profileIdc: U8
+	pub constraintSetFlags: U8
+	pub levelIdc: U8
+	pub spsId: I64
+	pub chromaFormatIdc: I64
+	pub separateColourPlaneFlag: Bool
+	pub bitDepthLuma: I64
+	pub bitDepthChroma: I64
+	pub log2MaxFrameNum: I64
+	pub picOrderCntType: I64
+	pub log2MaxPicOrderCntLsb: I64
+	pub maxNumRefFrames: I64
+	pub picWidthInMbs: I64
+	pub picHeightInMapUnits: I64
+	pub frameMbsOnlyFlag: Bool
+	pub frameCroppingFlag: Bool
+	pub cropLeft: I64
+	pub cropRight: I64
+	pub cropTop: I64
+	pub cropBottom: I64
+	pub codedWidth: I64
+	pub codedHeight: I64
+	pub width: I64
+	pub height: I64
+}
+
+/// Parsed H.264 Picture Parameter Set (PPS, ISO 14496-10 §7.3.2.2).
+pub struct H264Pps {
+	pub ppsId: I64
+	pub spsId: I64
+	pub entropyCodingModeFlag: Bool
+	pub bottomFieldPicOrderInFramePresentFlag: Bool
+	pub numSliceGroupsMinus1: I64
+	pub numRefIdxL0DefaultActive: I64
+	pub numRefIdxL1DefaultActive: I64
+	pub weightedPredFlag: Bool
+	pub weightedBipredIdc: I64
+	pub picInitQp: I64
+	pub picInitQs: I64
+	pub chromaQpIndexOffset: I64
+	pub deblockingFilterControlPresentFlag: Bool
+	pub constrainedIntraPredFlag: Bool
+	pub redundantPicCntPresentFlag: Bool
+}
+
+/// Parsed H.264 Slice Header (IDR and non-IDR, ISO 14496-10 §7.3.3).
+pub struct H264SliceHeader {
+	pub nalUnitType: U8
+	pub isIdr: Bool
+	pub firstMbInSlice: I64
+	pub rawSliceType: I64
+	pub sliceType: I64
+	pub ppsId: I64
+	pub frameNum: I64
+	pub fieldPicFlag: Bool
+	pub bottomFieldFlag: Bool
+	pub idrPicId: I64
+	pub picOrderCntLsb: I64
+}
+
+/// Inserts H.264 emulation-prevention bytes (`0x03`) so `00 00 00/01/02/03` never occurs in EBSP.
+pub fun AddEmulationPrevention(rbsp: Slice[U8]) -> List[U8] {
+	let n = rbsp.Len()
+	let out = List[U8].WithCapacity(n + n / 64 + 4)
+	var zeros: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = rbsp[i]
+		if zeros == 2 && b <= 0x03u8 {
+			out.Push(0x03u8)
+			zeros = 0
+		}
+		out.Push(b)
+		if b == 0u8 {
+			zeros += 1
+		} else {
+			zeros = 0
+		}
+		i += 1
+	}
+	out
+}
+
+/// Removes H.264 emulation-prevention bytes (`00 00 03 xx -> 00 00 xx`) with strict syntax validation.
+pub fun RemoveEmulationPrevention(ebsp: Slice[U8]) -> List[U8] ! VideoError {
+	let n = ebsp.Len()
+	let out = List[U8].WithCapacity(n)
+	var zeros: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = ebsp[i]
+		if zeros == 2 {
+			if b == 0x03u8 {
+				// Per ISO 14496-10 §7.4.1, a byte following 00 00 03 (if present) must be 0x00..=0x03.
+				if n - i >= 2 && ebsp[i + 1] > 0x03u8 {
+					return .Err(VideoError.New(.CorruptBitstream, "illegal byte after H.264 emulation prevention 0x03"))
+				}
+				zeros = 0
+				i += 1
+				continue
+			} else if b == 0x00u8 || b == 0x01u8 {
+				return .Err(VideoError.New(.CorruptBitstream, "unescaped start-code sequence inside H.264 EBSP"))
+			}
+		}
+		out.Push(b)
+		if b == 0u8 {
+			zeros += 1
+		} else {
+			zeros = 0
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Builds an `H264Nalu` from NAL header fields and an unescaped RBSP payload.
+pub fun BuildH264NaluFromRbsp(nalRefIdc: U8, nalUnitType: U8, rbspPayload: Slice[U8]) -> H264Nalu ! VideoError {
+	if nalRefIdc > 3u8 || nalUnitType == 0u8 || nalUnitType > 31u8 {
+		return .Err(VideoError.New(.InvalidArgument, "invalid H.264 NAL ref_idc or nal_unit_type"))
+	}
+	let hdr = ((nalRefIdc & 3u8) << 5u8) | (nalUnitType & 0x1Fu8)
+	let escaped = AddEmulationPrevention(rbspPayload)
+	let ebsp = List[U8].WithCapacity(1 + escaped.Len())
+	ebsp.Push(hdr)
+	ebsp.AppendSlice(escaped.AsSlice())
+	.Ok(H264Nalu{
+		forbiddenZeroBit: false
+		nalRefIdc: nalRefIdc
+		nalUnitType: nalUnitType
+		startCodeLen: 4
+		ebsp: ebsp
+	})
+}
+
+fun FindNextAnnexBStartCode(data: Slice[U8], from: I64) -> struct(I64, I64) {
+	let n = data.Len()
+	var i = from
+	for n - i >= 3 {
+		if data[i] == 0u8 && data[i + 1] == 0u8 {
+			if data[i + 2] == 1u8 {
+				return .(i, 3)
+			}
+			if n - i >= 4 && data[i + 2] == 0u8 && data[i + 3] == 1u8 {
+				return .(i, 4)
+			}
+		}
+		i += 1
+	}
+	.(-1, 0)
+}
+
+/// Splits an H.264 Annex-B byte stream (`00 00 01` and `00 00 00 01` start codes) into NAL units.
+pub fun SplitAnnexBNalus(data: Slice[U8], limits: VideoLimits) -> List[H264Nalu] ! VideoError {
+	let n = data.Len()
+	if n == 0 {
+		return .Err(VideoError.New(.Truncated, "empty H.264 Annex-B bitstream"))
+	}
+	if n > limits.maxTotalBytes {
+		return .Err(VideoError.New(.LimitExceeded, "H.264 Annex-B stream exceeds maxTotalBytes"))
+	}
+	let first = FindNextAnnexBStartCode(data, 0)
+	if first.0 < 0 {
+		return .Err(VideoError.New(.InvalidHeader, "no H.264 Annex-B start code found"))
+	}
+	// Leading bytes before the first start code must only be zero padding.
+	var z: I64 = 0
+	for z < first.0 {
+		if data[z] != 0u8 {
+			return .Err(VideoError.New(.InvalidHeader, "unexpected non-zero bytes before H.264 start code"))
+		}
+		z += 1
+	}
+	let out: List[H264Nalu] = []
+	var scPos = first.0
+	var scLen = first.1
+	for scPos >= 0 {
+		if out.Len() >= MAX_H264_NALUS {
+			return .Err(VideoError.New(.LimitExceeded, "H.264 NALU count exceeds maximum"))
+		}
+		let payloadStart = scPos + scLen
+		if payloadStart >= n {
+			return .Err(VideoError.New(.Truncated, "trailing H.264 start code with empty NALU"))
+		}
+		let next = FindNextAnnexBStartCode(data, payloadStart)
+		var payloadEnd = if next.0 >= 0 { next.0 } else { n }
+		// Trim trailing zero padding bytes that belong to the subsequent start code or stream end.
+		for payloadEnd > payloadStart && data[payloadEnd - 1] == 0u8 && next.0 >= 0 {
+			payloadEnd -= 1
+		}
+		if payloadEnd <= payloadStart {
+			return .Err(VideoError.New(.CorruptBitstream, "empty H.264 NALU payload between start codes"))
+		}
+		let hdr = data[payloadStart]
+		let forbidden = (hdr & 0x80u8) != 0u8
+		if forbidden {
+			return .Err(VideoError.New(.CorruptBitstream, "H.264 forbidden_zero_bit is set"))
+		}
+		let ebsp = List[U8].WithCapacity(payloadEnd - payloadStart)
+		ebsp.AppendSlice(data[payloadStart..payloadEnd])
+		out.Push(H264Nalu{
+			forbiddenZeroBit: false
+			nalRefIdc: (hdr >> 5u8) & 3u8
+			nalUnitType: hdr & 0x1Fu8
+			startCodeLen: scLen
+			ebsp: ebsp
+		})
+		scPos = next.0
+		scLen = next.1
+	}
+	.Ok(out)
+}
+
+/// Encapsulates a list of `H264Nalu`s into an Annex-B byte stream with 3-byte or 4-byte start codes.
+pub fun PackAnnexBNalus(
+	nalus: List[H264Nalu],
+	useFourByteStartCode: Bool,
+	limits: VideoLimits,
+) -> List[U8] ! VideoError {
+	if nalus.Len() == 0 {
+		return .Err(VideoError.New(.InvalidArgument, "PackAnnexBNalus requires at least one NALU"))
+	}
+	if nalus.Len() > MAX_H264_NALUS {
+		return .Err(VideoError.New(.LimitExceeded, "H.264 NALU count exceeds maximum"))
+	}
+	let scLen: I64 = if useFourByteStartCode { 4 } else { 3 }
+	var total: I64 = 0
+	var i: I64 = 0
+	for i < nalus.Len() {
+		let ebspLen = nalus[i].ebsp.Len()
+		if ebspLen == 0 {
+			return .Err(VideoError.New(.InvalidArgument, "empty H.264 NALU ebsp at index ${i}"))
+		}
+		if (nalus[i].ebsp[0] & 0x80u8) != 0u8 {
+			return .Err(VideoError.New(.InvalidArgument, "H.264 NALU has forbidden_zero_bit set"))
+		}
+		if limits.maxTotalBytes - total < scLen + ebspLen {
+			return .Err(VideoError.New(.LimitExceeded, "packed H.264 Annex-B stream exceeds maxTotalBytes"))
+		}
+		total += scLen + ebspLen
+		i += 1
+	}
+	let out = List[U8].WithCapacity(total)
+	i = 0
+	for i < nalus.Len() {
+		if useFourByteStartCode {
+			out.Push(0u8)
+		}
+		out.Push(0u8)
+		out.Push(0u8)
+		out.Push(1u8)
+		out.AppendSlice(nalus[i].ebsp.AsSlice())
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun IsHighProfileIdc(profileIdc: U8) -> Bool {
+	profileIdc == 100u8 || profileIdc == 110u8 || profileIdc == 122u8 || profileIdc == 244u8 ||
+		profileIdc == 44u8 || profileIdc == 83u8 || profileIdc == 86u8 || profileIdc == 118u8 ||
+		profileIdc == 128u8 || profileIdc == 138u8 || profileIdc == 139u8 || profileIdc == 134u8 ||
+		profileIdc == 135u8
+}
+
+fun SkipScalingList(var br: H264BitReader, sizeOfList: I64) -> Unit ! VideoError {
+	var lastScale: I64 = 8
+	var nextScale: I64 = 8
+	var j: I64 = 0
+	for j < sizeOfList {
+		if nextScale != 0 {
+			let delta = try br.ReadSe()
+			if delta < -128 || delta > 127 {
+				return .Err(VideoError.New(.CorruptBitstream, "H.264 scaling list delta_scale out of range"))
+			}
+			nextScale = (lastScale + delta + 256) % 256
+		}
+		lastScale = if nextScale == 0 { lastScale } else { nextScale }
+		j += 1
+	}
+	.Ok(.())
+}
+
+/// Parses an H.264 SPS NAL unit (raw EBSP including the 1-byte NAL header where type == 7).
+pub fun ParseH264Sps(naluBytes: Slice[U8], limits: VideoLimits) -> H264Sps ! VideoError {
+	if naluBytes.Len() < 5 {
+		return .Err(VideoError.New(.Truncated, "H.264 SPS NALU too short"))
+	}
+	if (naluBytes[0] & 0x80u8) != 0u8 || (naluBytes[0] & 0x1Fu8) != H264_NAL_SPS {
+		return .Err(VideoError.New(.InvalidHeader, "not an H.264 SPS NAL unit"))
+	}
+	let rbsp = try RemoveEmulationPrevention(naluBytes[1..naluBytes.Len()])
+	if rbsp.Len() < 4 {
+		return .Err(VideoError.New(.Truncated, "H.264 SPS RBSP too short"))
+	}
+	var br = H264BitReader.New(rbsp.AsSlice())
+	let profileIdc = try br.ReadBits(8) as U8
+	let constraintFlags = try br.ReadBits(8) as U8
+	let levelIdc = try br.ReadBits(8) as U8
+	let spsIdU = try br.ReadUe()
+	if spsIdU > MAX_H264_SPS_ID as U64 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 sps_id out of range (0..31)"))
+	}
+	let spsId = spsIdU as I64
+
+	var chromaFormatIdc: I64 = 1
+	var separateColourPlane = false
+	var bitDepthLuma: I64 = 8
+	var bitDepthChroma: I64 = 8
+	if IsHighProfileIdc(profileIdc) {
+		let cfi = try br.ReadUe()
+		if cfi > 3u64 {
+			return .Err(VideoError.New(.CorruptBitstream, "H.264 chroma_format_idc out of range"))
+		}
+		chromaFormatIdc = cfi as I64
+		if chromaFormatIdc == 3 {
+			separateColourPlane = try br.ReadFlag()
+		}
+		let bdl = try br.ReadUe()
+		let bdc = try br.ReadUe()
+		if bdl > 6u64 || bdc > 6u64 {
+			return .Err(VideoError.New(.CorruptBitstream, "H.264 bit_depth_minus8 out of range"))
+		}
+		bitDepthLuma = 8 + bdl as I64
+		bitDepthChroma = 8 + bdc as I64
+		_ = try br.ReadFlag() // qpprime_y_zero_transform_bypass_flag
+		let scalingPresent = try br.ReadFlag()
+		if scalingPresent {
+			let listCount: I64 = if chromaFormatIdc != 3 { 8 } else { 12 }
+			var si: I64 = 0
+			for si < listCount {
+				let present = try br.ReadFlag()
+				if present {
+					try SkipScalingList(var br, if si < 6 { 16 } else { 64 })
+				}
+				si += 1
+			}
+		}
+	}
+
+	let log2MaxFrameNumMinus4 = try br.ReadUe()
+	if log2MaxFrameNumMinus4 > 12u64 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 log2_max_frame_num_minus4 out of range"))
+	}
+	let log2MaxFrameNum = 4 + log2MaxFrameNumMinus4 as I64
+
+	let pocTypeU = try br.ReadUe()
+	if pocTypeU > 2u64 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 pic_order_cnt_type out of range"))
+	}
+	let pocType = pocTypeU as I64
+	var log2MaxPocLsb: I64 = 0
+	if pocType == 0 {
+		let l = try br.ReadUe()
+		if l > 12u64 {
+			return .Err(VideoError.New(.CorruptBitstream, "H.264 log2_max_pic_order_cnt_lsb_minus4 out of range"))
+		}
+		log2MaxPocLsb = 4 + l as I64
+	} else if pocType == 1 {
+		_ = try br.ReadFlag() // delta_pic_order_always_zero_flag
+		_ = try br.ReadSe() // offset_for_non_ref_pic
+		_ = try br.ReadSe() // offset_for_top_to_bottom_field
+		let cycleLen = try br.ReadUe()
+		if cycleLen > MAX_H264_REF_OFFSET_CYCLE as U64 {
+			return .Err(VideoError.New(.LimitExceeded, "H.264 num_ref_frames_in_pic_order_cnt_cycle exceeds 256"))
+		}
+		var ci: I64 = 0
+		for ci < cycleLen as I64 {
+			_ = try br.ReadSe()
+			ci += 1
+		}
+	}
+
+	let maxRefU = try br.ReadUe()
+	if maxRefU > 16u64 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 max_num_ref_frames exceeds 16"))
+	}
+	_ = try br.ReadFlag() // gaps_in_frame_num_value_allowed_flag
+
+	let widthMbsMinus1 = try br.ReadUe()
+	let heightMapMinus1 = try br.ReadUe()
+	if widthMbsMinus1 > 1023u64 || heightMapMinus1 > 1023u64 {
+		return .Err(VideoError.New(.LimitExceeded, "H.264 SPS macroblock dimensions exceed limit"))
+	}
+	let picWidthInMbs = 1 + widthMbsMinus1 as I64
+	let picHeightInMapUnits = 1 + heightMapMinus1 as I64
+	let frameMbsOnly = try br.ReadFlag()
+	if !frameMbsOnly {
+		_ = try br.ReadFlag() // mb_adaptive_frame_field_flag
+	}
+	_ = try br.ReadFlag() // direct_8x8_inference_flag
+
+	let croppingFlag = try br.ReadFlag()
+	var cropLeft: I64 = 0
+	var cropRight: I64 = 0
+	var cropTop: I64 = 0
+	var cropBottom: I64 = 0
+	if croppingFlag {
+		let cl = try br.ReadUe()
+		let cr = try br.ReadUe()
+		let ct = try br.ReadUe()
+		let cb = try br.ReadUe()
+		if cl > 16384u64 || cr > 16384u64 || ct > 16384u64 || cb > 16384u64 {
+			return .Err(VideoError.New(.CorruptBitstream, "H.264 SPS crop offsets out of range"))
+		}
+		cropLeft = cl as I64
+		cropRight = cr as I64
+		cropTop = ct as I64
+		cropBottom = cb as I64
+	}
+
+	let codedWidth = picWidthInMbs * 16
+	let heightMul: I64 = if frameMbsOnly { 1 } else { 2 }
+	let codedHeight = picHeightInMapUnits * 16 * heightMul
+
+	// ISO 14496-10 §7.4.2.1.1 crop unit calculation.
+	var cropUnitX: I64 = 1
+	var cropUnitY: I64 = heightMul
+	if !separateColourPlane && chromaFormatIdc != 0 {
+		let subWidthC: I64 = if chromaFormatIdc == 1 || chromaFormatIdc == 2 {
+			2
+		} else {
+			1
+		}
+		let subHeightC: I64 = if chromaFormatIdc == 1 { 2 } else { 1 }
+		cropUnitX = subWidthC
+		cropUnitY = subHeightC * heightMul
+	}
+	let cropH = (cropLeft + cropRight) * cropUnitX
+	let cropV = (cropTop + cropBottom) * cropUnitY
+	if cropH >= codedWidth || cropV >= codedHeight {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 SPS frame cropping exceeds coded frame dimensions"))
+	}
+	let width = codedWidth - cropH
+	let height = codedHeight - cropV
+	try ValidateDimensions(width, height, limits)
+
+	.Ok(H264Sps{
+		profileIdc: profileIdc
+		constraintSetFlags: constraintFlags
+		levelIdc: levelIdc
+		spsId: spsId
+		chromaFormatIdc: chromaFormatIdc
+		separateColourPlaneFlag: separateColourPlane
+		bitDepthLuma: bitDepthLuma
+		bitDepthChroma: bitDepthChroma
+		log2MaxFrameNum: log2MaxFrameNum
+		picOrderCntType: pocType
+		log2MaxPicOrderCntLsb: log2MaxPocLsb
+		maxNumRefFrames: maxRefU as I64
+		picWidthInMbs: picWidthInMbs
+		picHeightInMapUnits: picHeightInMapUnits
+		frameMbsOnlyFlag: frameMbsOnly
+		frameCroppingFlag: croppingFlag
+		cropLeft: cropLeft
+		cropRight: cropRight
+		cropTop: cropTop
+		cropBottom: cropBottom
+		codedWidth: codedWidth
+		codedHeight: codedHeight
+		width: width
+		height: height
+	})
+}
+
+/// Parses an H.264 PPS NAL unit (raw EBSP including the 1-byte NAL header where type == 8).
+pub fun ParseH264Pps(naluBytes: Slice[U8]) -> H264Pps ! VideoError {
+	if naluBytes.Len() < 2 {
+		return .Err(VideoError.New(.Truncated, "H.264 PPS NALU too short"))
+	}
+	if (naluBytes[0] & 0x80u8) != 0u8 || (naluBytes[0] & 0x1Fu8) != H264_NAL_PPS {
+		return .Err(VideoError.New(.InvalidHeader, "not an H.264 PPS NAL unit"))
+	}
+	let rbsp = try RemoveEmulationPrevention(naluBytes[1..naluBytes.Len()])
+	var br = H264BitReader.New(rbsp.AsSlice())
+	let ppsIdU = try br.ReadUe()
+	let spsIdU = try br.ReadUe()
+	if ppsIdU > MAX_H264_PPS_ID as U64 || spsIdU > MAX_H264_SPS_ID as U64 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 pps_id or sps_id out of range"))
+	}
+	let entropyCoding = try br.ReadFlag()
+	let bottomFieldPoc = try br.ReadFlag()
+	let numSliceGroupsMinus1U = try br.ReadUe()
+	if numSliceGroupsMinus1U >= MAX_H264_SLICE_GROUPS as U64 {
+		return .Err(VideoError.New(.LimitExceeded, "H.264 num_slice_groups_minus1 exceeds 7"))
+	}
+	let numSliceGroupsMinus1 = numSliceGroupsMinus1U as I64
+	if numSliceGroupsMinus1 > 0 {
+		return .Err(VideoError.New(.Unsupported, "H.264 FMO slice groups (>1) are not supported"))
+	}
+	let refL0Minus1 = try br.ReadUe()
+	let refL1Minus1 = try br.ReadUe()
+	if refL0Minus1 > 31u64 || refL1Minus1 > 31u64 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 num_ref_idx_default_active_minus1 exceeds 31"))
+	}
+	let weightedPred = try br.ReadFlag()
+	let weightedBipred = try br.ReadBits(2) as I64
+	let qpMinus26 = try br.ReadSe()
+	let qsMinus26 = try br.ReadSe()
+	let chromaOffset = try br.ReadSe()
+	if qpMinus26 < -26 || qpMinus26 > 25 || qsMinus26 < -26 || qsMinus26 > 25 ||
+			chromaOffset < -12 || chromaOffset > 12 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 PPS QP offset out of spec range"))
+	}
+	let deblockingControl = try br.ReadFlag()
+	let constrainedIntra = try br.ReadFlag()
+	let redundantPicCnt = try br.ReadFlag()
+	.Ok(H264Pps{
+		ppsId: ppsIdU as I64
+		spsId: spsIdU as I64
+		entropyCodingModeFlag: entropyCoding
+		bottomFieldPicOrderInFramePresentFlag: bottomFieldPoc
+		numSliceGroupsMinus1: numSliceGroupsMinus1
+		numRefIdxL0DefaultActive: 1 + refL0Minus1 as I64
+		numRefIdxL1DefaultActive: 1 + refL1Minus1 as I64
+		weightedPredFlag: weightedPred
+		weightedBipredIdc: weightedBipred
+		picInitQp: 26 + qpMinus26
+		picInitQs: 26 + qsMinus26
+		chromaQpIndexOffset: chromaOffset
+		deblockingFilterControlPresentFlag: deblockingControl
+		constrainedIntraPredFlag: constrainedIntra
+		redundantPicCntPresentFlag: redundantPicCnt
+	})
+}
+
+/// Parses an H.264 IDR or non-IDR slice header (`nal_unit_type` 1..=5) using its active `sps` and `pps`.
+pub fun ParseH264SliceHeader(naluBytes: Slice[U8], sps: H264Sps, pps: H264Pps) -> H264SliceHeader ! VideoError {
+	if naluBytes.Len() < 2 {
+		return .Err(VideoError.New(.Truncated, "H.264 slice NALU too short"))
+	}
+	if (naluBytes[0] & 0x80u8) != 0u8 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 slice forbidden_zero_bit is set"))
+	}
+	let nalType = naluBytes[0] & 0x1Fu8
+	if nalType < H264_NAL_SLICE || nalType > H264_NAL_IDR {
+		return .Err(VideoError.New(.InvalidHeader, "NAL unit type ${nalType} is not a coded slice"))
+	}
+	let rbsp = try RemoveEmulationPrevention(naluBytes[1..naluBytes.Len()])
+	var br = H264BitReader.New(rbsp.AsSlice())
+	let firstMbU = try br.ReadUe()
+	let maxMbs = sps.picWidthInMbs * sps.picHeightInMapUnits * (if sps.frameMbsOnlyFlag { 1 } else { 2 })
+	if firstMbU >= maxMbs as U64 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 first_mb_in_slice exceeds picture macroblocks"))
+	}
+	let rawSliceTypeU = try br.ReadUe()
+	if rawSliceTypeU > 9u64 {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 slice_type out of range (0..9)"))
+	}
+	let rawSliceType = rawSliceTypeU as I64
+	let sliceType = rawSliceType % 5
+	let isIdr = nalType == H264_NAL_IDR
+	if isIdr && sliceType != H264_SLICE_I && sliceType != H264_SLICE_SI {
+		return .Err(VideoError.New(.CorruptBitstream, "H.264 IDR slice must have I or SI slice_type"))
+	}
+	let ppsIdU = try br.ReadUe()
+	if ppsIdU as I64 != pps.ppsId {
+		return .Err(VideoError.New(.InvalidHeader, "H.264 slice pps_id mismatch"))
+	}
+	if sps.separateColourPlaneFlag {
+		_ = try br.ReadBits(2) // colour_plane_id
+	}
+	if sps.log2MaxFrameNum < 4 || sps.log2MaxFrameNum > 16 {
+		return .Err(VideoError.New(.InvalidArgument, "invalid SPS log2MaxFrameNum"))
+	}
+	let frameNum = try br.ReadBits(sps.log2MaxFrameNum) as I64
+	var fieldPic = false
+	var bottomField = false
+	if !sps.frameMbsOnlyFlag {
+		fieldPic = try br.ReadFlag()
+		if fieldPic {
+			bottomField = try br.ReadFlag()
+		}
+	}
+	var idrPicId: I64 = 0
+	if isIdr {
+		let idrU = try br.ReadUe()
+		if idrU > 65535u64 {
+			return .Err(VideoError.New(.CorruptBitstream, "H.264 idr_pic_id exceeds 65535"))
+		}
+		idrPicId = idrU as I64
+	}
+	var pocLsb: I64 = 0
+	if sps.picOrderCntType == 0 {
+		if sps.log2MaxPicOrderCntLsb < 4 || sps.log2MaxPicOrderCntLsb > 16 {
+			return .Err(VideoError.New(.InvalidArgument, "invalid SPS log2MaxPicOrderCntLsb"))
+		}
+		pocLsb = try br.ReadBits(sps.log2MaxPicOrderCntLsb) as I64
+	}
+	.Ok(H264SliceHeader{
+		nalUnitType: nalType
+		isIdr: isIdr
+		firstMbInSlice: firstMbU as I64
+		rawSliceType: rawSliceType
+		sliceType: sliceType
+		ppsId: ppsIdU as I64
+		frameNum: frameNum
+		fieldPicFlag: fieldPic
+		bottomFieldFlag: bottomField
+		idrPicId: idrPicId
+		picOrderCntLsb: pocLsb
+	})
+}

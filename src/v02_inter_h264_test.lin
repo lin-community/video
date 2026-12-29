@@ -1,0 +1,764 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeTexturedSceneFrame(w: I64, h: I64, shiftX: I64, shiftY: I64) -> Yuv420pFrame {
+	let limits = VideoLimits.Default()
+	let f = match Yuv420pFrame.New(w, h, limits) {
+		.Ok(v) => v
+		.Err(e) => panic ("MakeTexturedSceneFrame failed: " + e.ToString())
+	}
+	var y: I64 = 0
+	for y < h {
+		var x: I64 = 0
+		for x < w {
+			let sx = x + shiftX
+			let sy = y + shiftY
+			// Smooth background gradient + high-contrast geometric blocks for motion estimation.
+			var luma = 40 + (sx * 3 + sy * 2 & 0x7F)
+			if (sx / 24 + sy / 24) % 2 == 0 {
+				luma += 48
+			}
+			let bx = sx - 48
+			let by = sy - 36
+			if bx >= 0 && bx < 32 && by >= 0 && by < 24 {
+				luma = 220
+			}
+			f.y[y * w + x] = ClampByte(luma)
+			x += 1
+		}
+		y += 1
+	}
+	let cw = f.ChromaWidth()
+	let ch = f.ChromaHeight()
+	let csx = shiftX / 2
+	let csy = shiftY / 2
+	var cy: I64 = 0
+	for cy < ch {
+		var cx: I64 = 0
+		for cx < cw {
+			let sx = cx + csx
+			let sy = cy + csy
+			f.u[cy * cw + cx] = ClampByte(96 + (sx * 2 & 0x3F))
+			f.v[cy * cw + cx] = ClampByte(160 - (sy * 2 & 0x3F))
+			cx += 1
+		}
+		cy += 1
+	}
+	f
+}
+
+@Test
+fun TestVp8InterStaticAndPanningCompressionAndPsnr(t: ^testing.Test) {
+	let limits = VideoLimits.Default()
+	let opts = Vp8InterOptions{
+		quality: 85
+		loopFilterLevel: 0
+		loopFilterSharpness: 0
+		simpleFilter: false
+		searchRange: 16
+		keyframeInterval: 30
+		goldenInterval: 10
+	}
+
+	// 1. Static sequence (128x96, 1 I-frame + 3 P-frames).
+	let staticSrc = MakeTexturedSceneFrame(128, 96, 0, 0)
+	var sEnc = match Vp8Encoder.New(128, 96, opts, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var sDec = Vp8Decoder.New(limits)
+
+	let iBytes = match sEnc.EncodeFrame(staticSrc) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dec0 = match sDec.DecodeFrame(iBytes.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let psnrI = ComputePsnr(staticSrc.y, dec0.y)
+	t.Assert(psnrI >= 30.0, "static I-frame PSNR too low: ${psnrI}")
+
+	let pStaticBytes = match sEnc.EncodeFrame(staticSrc) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let staticStats1 = sEnc.LastStats()
+	t.Assert(!staticStats1.isKeyframe, "expected P-frame")
+	let pStaticBytes2 = match sEnc.EncodeFrame(staticSrc) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let staticStats2 = sEnc.LastStats()
+	t.Log("VIDEO_STATIC: I=${iBytes.Len()}B P1=${pStaticBytes.Len()}B P2=${pStaticBytes2.Len()}B " +
+		"skip1=${staticStats1.skipMacroblocks}/${staticStats1.macroblocks} " +
+		"skip2=${staticStats2.skipMacroblocks}/${staticStats2.macroblocks} " +
+		"inter1=${staticStats1.interMacroblocks} inter2=${staticStats2.interMacroblocks}")
+	t.Assert(
+		staticStats2.skipMacroblocks >= staticStats2.macroblocks * 3 / 4,
+		"static P-frame #2 skip=${staticStats2.skipMacroblocks}/${staticStats2.macroblocks} I=${iBytes.Len()} P1=${pStaticBytes.Len()} P2=${pStaticBytes2.Len()}",
+	)
+	t.Assert(
+		pStaticBytes.Len() * 3 < iBytes.Len(),
+		"static P-frame #1 (${pStaticBytes.Len()}B) should be <33% of I-frame (${iBytes.Len()}B)",
+	)
+	t.Assert(
+		pStaticBytes2.Len() * 10 < iBytes.Len(),
+		"static P-frame #2 (${pStaticBytes2.Len()}B) should be <10% of I-frame (${iBytes.Len()}B)",
+	)
+
+	let hdrP = match ParseVp8InterHeader(pStaticBytes.AsSlice(), limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!hdrP.isKeyframe, "ParseVp8InterHeader isKeyframe should be false")
+	t.Assert(hdrP.refreshLast, "refreshLast should be true")
+
+	let dec1 = match sDec.DecodeFrame(pStaticBytes.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dec2 = match sDec.DecodeFrame(pStaticBytes2.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let psnrStatic1 = ComputePsnr(staticSrc.y, dec1.y)
+	let psnrStatic2 = ComputePsnr(staticSrc.y, dec2.y)
+	t.Assert(psnrStatic1 >= 34.0, "static P-frame #1 PSNR too low: ${psnrStatic1}")
+	t.Assert(psnrStatic2 >= 34.0, "static P-frame #2 PSNR too low: ${psnrStatic2}")
+	t.Log("VIDEO_STATIC: I=${iBytes.Len()}B P1=${pStaticBytes.Len()}B P2=${pStaticBytes2.Len()}B " +
+		"skip1=${staticStats1.skipMacroblocks}/${staticStats1.macroblocks} " +
+		"skip2=${staticStats2.skipMacroblocks}/${staticStats2.macroblocks} " +
+		"psnrI=${psnrI} psnrP1=${psnrStatic1} psnrP2=${psnrStatic2}")
+
+	// 2. Panning sequence (128x96, shifting +4px X, +2px Y per frame across 5 frames).
+	var pEnc = match Vp8Encoder.New(128, 96, opts, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var pDec = Vp8Decoder.New(limits)
+	var totalGopBytes: I64 = 0
+	var totalAllIntraBytes: I64 = 0
+	var minPanPsnr: F64 = 99.0
+	var fi: I64 = 0
+	for fi < 5 {
+		let src = MakeTexturedSceneFrame(128, 96, fi * 4, fi * 2)
+		let intraOnly = match EncodeVp8Keyframe(
+			src,
+			Vp8EncodeOptions{
+				quality: opts.quality
+				loopFilterLevel: 0
+				loopFilterSharpness: 0
+				simpleFilter: false
+			},
+			limits,
+		) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		totalAllIntraBytes += intraOnly.Len()
+
+		let pkt = if fi == 0 {
+			match pEnc.EncodeKeyframe(src) {
+				.Ok(v) => v
+				.Err(e) => {
+					t.Fail(e.ToString())
+					return
+				}
+			}
+		} else {
+			match pEnc.EncodeInterframe(src, fi == 2) {
+				.Ok(v) => v
+				.Err(e) => {
+					t.Fail(e.ToString())
+					return
+				}
+			}
+		}
+		totalGopBytes += pkt.Len()
+
+		let dec = match pDec.DecodeFrame(pkt.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let psnr = ComputePsnr(src.y, dec.y)
+		if psnr < minPanPsnr {
+			minPanPsnr = psnr
+		}
+		fi += 1
+	}
+	t.Assert(minPanPsnr >= 29.0, "panning sequence min PSNR too low: ${minPanPsnr}")
+	// GOP (1 I + 4 P) must be significantly smaller than 5 I-frames (>40% reduction).
+	t.Log("VIDEO_PANNING: allI=${totalAllIntraBytes}B gop=${totalGopBytes}B minPsnr=${minPanPsnr}")
+	t.Assert(
+		totalGopBytes * 100 < totalAllIntraBytes * 60,
+		"panning GOP (${totalGopBytes}B) did not achieve >40% savings vs all-I (${totalAllIntraBytes}B)",
+	)
+
+	// 3. Golden-frame reference recall (Scene A -> Scene B -> Scene A).
+	let sceneA = MakeTexturedSceneFrame(64, 64, 0, 0)
+	let sceneB = MakeTestGradientFrame(64, 64)
+	var gEnc = match Vp8Encoder.New(64, 64, opts, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var gDec = Vp8Decoder.New(limits)
+	let g0 = match gEnc.EncodeKeyframe(sceneA) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match gDec.DecodeFrame(g0.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Frame 1 = sceneB without refreshing golden (golden remains sceneA).
+	let g1 = match gEnc.EncodeInterframe(sceneB, false) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match gDec.DecodeFrame(g1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Frame 2 = back to sceneA -> encoder should pick goldenFrame!
+	let g2 = match gEnc.EncodeInterframe(sceneA, false) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(gEnc.LastStats().goldenRefMacroblocks > 0, "expected goldenFrame reuse on return to sceneA")
+	let decG2 = match gDec.DecodeFrame(g2.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ComputePsnr(sceneA.y, decG2.y) >= 30.0, "golden-ref frame PSNR too low")
+
+	// 4. Non-aligned dimensions (77x53) + loop filter enabled round-trip.
+	let lfOpts = Vp8InterOptions{
+		quality: 82
+		loopFilterLevel: 12
+		loopFilterSharpness: 1
+		simpleFilter: true
+		searchRange: 8
+	}
+	var nEnc = match Vp8Encoder.New(77, 53, lfOpts, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var nDec = Vp8Decoder.New(limits)
+	let nf0 = MakeTexturedSceneFrame(77, 53, 0, 0)
+	let nf1 = MakeTexturedSceneFrame(77, 53, 2, 2)
+	let nb0 = match nEnc.EncodeFrame(nf0) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let nb1 = match nEnc.EncodeFrame(nf1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match nDec.DecodeFrame(nb0.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let nd1 = match nDec.DecodeFrame(nb1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ComputePsnr(nf1.y, nd1.y) >= 28.0, "non-aligned loop-filtered P-frame PSNR too low")
+}
+
+@Test
+fun TestVp8InterAdversarialTruncationAndErrors(t: ^testing.Test) {
+	let limits = VideoLimits.Default()
+	let opts = Vp8InterOptions.Default()
+	let f0 = MakeTexturedSceneFrame(64, 48, 0, 0)
+	let f1 = MakeTexturedSceneFrame(64, 48, 4, 2)
+
+	var enc = match Vp8Encoder.New(64, 48, opts, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// P-frame before keyframe must fail.
+	match enc.EncodeInterframe(f0, false) {
+		.Ok(_) => t.Fail("EncodeInterframe before keyframe should fail")
+		.Err(_) => {}
+	}
+	let kf = match enc.EncodeKeyframe(f0) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pf = match enc.EncodeInterframe(f1, false) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Decoding P-frame without prior keyframe must fail.
+	var coldDec = Vp8Decoder.New(limits)
+	match coldDec.DecodeFrame(pf.AsSlice()) {
+		.Ok(_) => t.Fail("DecodeFrame P-frame without ref must fail")
+		.Err(_) => {}
+	}
+
+	// Truncation sweep on valid P-frame (0, 1, 2, 3, 4, 7, 8, 14, 15, 16, half, len-1).
+	var dec = Vp8Decoder.New(limits)
+	_ = match dec.DecodeFrame(kf.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let cutLens: List[I64] = [0, 1, 2, 3, 4, 7, 8, 14, 15, 16, pf.Len() / 2, pf.Len() - 1]
+	for cut in cutLens {
+		if cut < pf.Len() {
+			match dec.DecodeFrame(pf.AsSlice()[0..cut]) {
+				.Ok(_) => t.Fail("expected error on truncated P-frame len=${cut}")
+				.Err(_) => {}
+			}
+		}
+	}
+
+	// Corrupt first_part_size exceeding frame bounds.
+	let badPart: List[U8] = [0xF1u8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+	match dec.DecodeFrame(badPart.AsSlice()) {
+		.Ok(_) => t.Fail("expected error on oversized first_part_size")
+		.Err(_) => {}
+	}
+	match ParseVp8InterHeader(kf.AsSlice(), limits) {
+		.Ok(_) => t.Fail("ParseVp8InterHeader must reject keyframe")
+		.Err(_) => {}
+	}
+}
+
+fun BuildSyntheticSpsNalu(
+	profileIdc: U8,
+	levelIdc: U8,
+	widthMbsMinus1: U64,
+	heightMapMinus1: U64,
+	cropRight: U64,
+	cropBottom: U64,
+) -> H264Nalu {
+	var bw = H264BitWriter.New()
+	bw.WriteBits(profileIdc as U64, 8)
+	bw.WriteBits(0xC0u64, 8) // constraint flags
+	bw.WriteBits(levelIdc as U64, 8)
+	bw.WriteUe(0u64) // sps_id = 0
+	if IsHighProfileIdc(profileIdc) {
+		bw.WriteUe(1u64) // chroma_format_idc = 1 (4:2:0)
+		bw.WriteUe(0u64) // bit_depth_luma_minus8
+		bw.WriteUe(0u64) // bit_depth_chroma_minus8
+		bw.WriteBit(false) // qpprime_y_zero_transform_bypass_flag
+		bw.WriteBit(false) // seq_scaling_matrix_present_flag
+	}
+	bw.WriteUe(0u64) // log2_max_frame_num_minus4 = 0 -> 4 bits
+	bw.WriteUe(0u64) // pic_order_cnt_type = 0
+	bw.WriteUe(2u64) // log2_max_pic_order_cnt_lsb_minus4 = 2 -> 6 bits
+	bw.WriteUe(2u64) // max_num_ref_frames = 2
+	bw.WriteBit(false) // gaps_in_frame_num_value_allowed_flag
+	bw.WriteUe(widthMbsMinus1)
+	bw.WriteUe(heightMapMinus1)
+	bw.WriteBit(true) // frame_mbs_only_flag = 1
+	bw.WriteBit(true) // direct_8x8_inference_flag = 1
+	if cropRight > 0u64 || cropBottom > 0u64 {
+		bw.WriteBit(true) // frame_cropping_flag
+		bw.WriteUe(0u64) // left
+		bw.WriteUe(cropRight)
+		bw.WriteUe(0u64) // top
+		bw.WriteUe(cropBottom)
+	} else {
+		bw.WriteBit(false)
+	}
+	bw.WriteBit(false) // vui_parameters_present_flag
+	let rbsp = bw.FinishRbsp()
+	match BuildH264NaluFromRbsp(3u8, H264_NAL_SPS, rbsp.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun BuildSyntheticPpsNalu(ppsId: U64, spsId: U64, cabac: Bool) -> H264Nalu {
+	var bw = H264BitWriter.New()
+	bw.WriteUe(ppsId)
+	bw.WriteUe(spsId)
+	bw.WriteBit(cabac)
+	bw.WriteBit(false) // bottom_field_pic_order_in_frame_present_flag
+	bw.WriteUe(0u64) // num_slice_groups_minus1 = 0
+	bw.WriteUe(0u64) // num_ref_idx_l0_default_active_minus1 = 0
+	bw.WriteUe(0u64) // num_ref_idx_l1_default_active_minus1 = 0
+	bw.WriteBit(false) // weighted_pred_flag
+	bw.WriteBits(0u64, 2) // weighted_bipred_idc
+	bw.WriteSe(-4) // pic_init_qp_minus26 -> QP = 22
+	bw.WriteSe(0) // pic_init_qs_minus26
+	bw.WriteSe(-2) // chroma_qp_index_offset
+	bw.WriteBit(true) // deblocking_filter_control_present_flag
+	bw.WriteBit(false) // constrained_intra_pred_flag
+	bw.WriteBit(false) // redundant_pic_cnt_present_flag
+	let rbsp = bw.FinishRbsp()
+	match BuildH264NaluFromRbsp(3u8, H264_NAL_PPS, rbsp.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun BuildSyntheticSliceNalu(
+	nalType: U8,
+	firstMb: U64,
+	sliceType: U64,
+	ppsId: U64,
+	frameNum: U64,
+	idrPicId: U64,
+	pocLsb: U64,
+) -> H264Nalu {
+	var bw = H264BitWriter.New()
+	bw.WriteUe(firstMb)
+	bw.WriteUe(sliceType)
+	bw.WriteUe(ppsId)
+	bw.WriteBits(frameNum, 4) // log2MaxFrameNum = 4
+	if nalType == H264_NAL_IDR {
+		bw.WriteUe(idrPicId)
+	}
+	bw.WriteBits(pocLsb, 6) // log2MaxPicOrderCntLsb = 6
+	let rbsp = bw.FinishRbsp()
+	let refIdc: U8 = if nalType == H264_NAL_IDR { 3u8 } else { 2u8 }
+	match BuildH264NaluFromRbsp(refIdc, nalType, rbsp.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestH264AnnexBEmulationExpGolombAndHeaders(t: ^testing.Test) {
+	let limits = VideoLimits.Default()
+
+	// 1. Emulation prevention round-trip on start-code-like sequences.
+	let tricky: List[U8] = [
+		0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8,
+		0x03u8, 0x00u8, 0x00u8, 0x04u8, 0xAAu8,
+	]
+	let escaped = AddEmulationPrevention(tricky.AsSlice())
+	// Verify no raw `00 00 00` or `00 00 01` remains in escaped EBSP.
+	var i: I64 = 0
+	for escaped.Len() - i >= 3 {
+		let badSeq = escaped[i] == 0u8 && escaped[i + 1] == 0u8 && (escaped[i + 2] == 0u8 || escaped[i + 2] == 1u8)
+		t.Assert(!badSeq, "unescaped 00 00 00/01 found in EBSP at ${i}")
+		i += 1
+	}
+	let unescaped = match RemoveEmulationPrevention(escaped.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(unescaped.Len(), tricky.Len(), "RBSP round-trip len")
+	i = 0
+	for i < tricky.Len() {
+		t.Equal(unescaped[i], tricky[i], "RBSP byte mismatch at ${i}")
+		i += 1
+	}
+
+	// 2. Exp-Golomb ue(v) & se(v) round-trip + zero-run bomb rejection.
+	var bw = H264BitWriter.New()
+	let ueVals: List[U64] = [0u64, 1u64, 2u64, 3u64, 7u64, 15u64, 128u64, 4095u64, 65535u64]
+	let seVals: List[I64] = [0, 1, -1, 2, -2, 7, -8, 127, -128, 32767, -32768]
+	for u in ueVals {
+		bw.WriteUe(u)
+	}
+	for s in seVals {
+		bw.WriteSe(s)
+	}
+	let egBuf = bw.FinishRbsp()
+	var br = H264BitReader.New(egBuf.AsSlice())
+	for u in ueVals {
+		let got = match br.ReadUe() {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(got, u, "ue(v) mismatch")
+	}
+	for s in seVals {
+		let got = match br.ReadSe() {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(got, s, "se(v) mismatch")
+	}
+	// Bomb: 40 zero bits in a row -> must fail with CorruptBitstream.
+	let zeroBomb: List[U8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0x80u8]
+	var bombBr = H264BitReader.New(zeroBomb.AsSlice())
+	match bombBr.ReadUe() {
+		.Ok(_) => t.Fail("expected ue(v) leading-zero bomb error")
+		.Err(_) => {}
+	}
+
+	// 3. High Profile 1920x1080 (120x68 MBs, cropBottom=4 -> 1088 - 8 = 1080) SPS + PPS + IDR + P-Slice Annex-B round-trip.
+	let sps1080 = BuildSyntheticSpsNalu(100u8, 40u8, 119u64, 67u64, 0u64, 4u64)
+	let pps = BuildSyntheticPpsNalu(0u64, 0u64, true)
+	let idr = BuildSyntheticSliceNalu(H264_NAL_IDR, 0u64, 7u64, 0u64, 0u64, 1u64, 0u64) // slice_type 7 -> I (7 % 5 == 2)
+	let pSlice = BuildSyntheticSliceNalu(H264_NAL_SLICE, 0u64, 5u64, 0u64, 1u64, 0u64, 2u64) // slice_type 5 -> P (5 % 5 == 0)
+
+	// Mix 4-byte and 3-byte start codes to verify both forms.
+	let annexB: List[U8] = []
+	annexB.AppendSlice([0u8, 0u8, 0u8, 1u8])
+	annexB.AppendSlice(sps1080.ebsp.AsSlice())
+	annexB.AppendSlice([0u8, 0u8, 1u8])
+	annexB.AppendSlice(pps.ebsp.AsSlice())
+	annexB.AppendSlice([0u8, 0u8, 0u8, 1u8])
+	annexB.AppendSlice(idr.ebsp.AsSlice())
+	annexB.AppendSlice([0u8, 0u8, 1u8])
+	annexB.AppendSlice(pSlice.ebsp.AsSlice())
+
+	let nalus = match SplitAnnexBNalus(annexB.AsSlice(), limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(nalus.Len(), 4, "expected 4 Annex-B NALUs")
+	t.Equal(nalus[0].startCodeLen, 4, "sps 4B start code")
+	t.Equal(nalus[1].startCodeLen, 3, "pps 3B start code")
+	t.Equal(nalus[0].nalUnitType, H264_NAL_SPS, "nalu 0 SPS")
+	t.Equal(nalus[1].nalUnitType, H264_NAL_PPS, "nalu 1 PPS")
+	t.Equal(nalus[2].nalUnitType, H264_NAL_IDR, "nalu 2 IDR")
+	t.Equal(nalus[3].nalUnitType, H264_NAL_SLICE, "nalu 3 non-IDR slice")
+
+	// Repack via PackAnnexBNalus and verify re-split consistency.
+	let repacked = match PackAnnexBNalus(nalus, true, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let resplit = match SplitAnnexBNalus(repacked.AsSlice(), limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(resplit.Len(), 4, "repacked Annex-B NALU count")
+
+	let parsedSps = match ParseH264Sps(nalus[0].ebsp.AsSlice(), limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(parsedSps.profileIdc, 100u8, "High profile_idc")
+	t.Equal(parsedSps.levelIdc, 40u8, "level 4.0")
+	t.Equal(parsedSps.codedWidth, 1920, "codedWidth")
+	t.Equal(parsedSps.codedHeight, 1088, "codedHeight")
+	t.Equal(parsedSps.width, 1920, "cropped width")
+	t.Equal(parsedSps.height, 1080, "cropped height")
+	t.Assert(parsedSps.frameCroppingFlag, "cropping flag")
+
+	let parsedPps = match ParseH264Pps(nalus[1].ebsp.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(parsedPps.ppsId, 0, "ppsId")
+	t.Equal(parsedPps.spsId, 0, "spsId")
+	t.Assert(parsedPps.entropyCodingModeFlag, "CABAC enabled")
+	t.Equal(parsedPps.picInitQp, 22, "picInitQp")
+	t.Equal(parsedPps.chromaQpIndexOffset, -2, "chromaQpIndexOffset")
+
+	let parsedIdr = match ParseH264SliceHeader(nalus[2].ebsp.AsSlice(), parsedSps, parsedPps) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(parsedIdr.isIdr, "IDR slice")
+	t.Equal(parsedIdr.sliceType, H264_SLICE_I, "IDR sliceType == I")
+	t.Equal(parsedIdr.idrPicId, 1, "idrPicId")
+
+	let parsedP = match ParseH264SliceHeader(nalus[3].ebsp.AsSlice(), parsedSps, parsedPps) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!parsedP.isIdr, "non-IDR slice")
+	t.Equal(parsedP.sliceType, H264_SLICE_P, "non-IDR sliceType == P")
+	t.Equal(parsedP.frameNum, 1, "frameNum")
+	t.Equal(parsedP.picOrderCntLsb, 2, "pocLsb")
+}
+
+@Test
+fun TestH264AdversarialBombsAndMalformedInputs(t: ^testing.Test) {
+	let limits = VideoLimits.Default()
+
+	// Empty & start-code-only & forbidden_zero_bit=1 streams.
+	let empty: List[U8] = []
+	match SplitAnnexBNalus(empty.AsSlice(), limits) {
+		.Ok(_) => t.Fail("empty Annex-B must fail")
+		.Err(_) => {}
+	}
+	let trailingSc: List[U8] = [0u8, 0u8, 0u8, 1u8]
+	match SplitAnnexBNalus(trailingSc.AsSlice(), limits) {
+		.Ok(_) => t.Fail("trailing start code must fail")
+		.Err(_) => {}
+	}
+	let forbiddenNalu: List[U8] = [0u8, 0u8, 1u8, 0x87u8, 0x42u8, 0x00u8, 0x1Eu8]
+	match SplitAnnexBNalus(forbiddenNalu.AsSlice(), limits) {
+		.Ok(_) => t.Fail("forbidden_zero_bit=1 must fail")
+		.Err(_) => {}
+	}
+
+	// Illegal emulation-prevention sequence `00 00 03 04` and unescaped `00 00 01`.
+	let badEpb: List[U8] = [0x00u8, 0x00u8, 0x03u8, 0x04u8]
+	match RemoveEmulationPrevention(badEpb.AsSlice()) {
+		.Ok(_) => t.Fail("illegal 00 00 03 04 must fail")
+		.Err(_) => {}
+	}
+	let unescapedSc: List[U8] = [0x11u8, 0x00u8, 0x00u8, 0x01u8, 0x22u8]
+	match RemoveEmulationPrevention(unescapedSc.AsSlice()) {
+		.Ok(_) => t.Fail("unescaped 00 00 01 inside EBSP must fail")
+		.Err(_) => {}
+	}
+
+	// SPS resolution bomb (widthMbsMinus1 = 1500 -> > limit).
+	let bombSps = BuildSyntheticSpsNalu(66u8, 51u8, 1500u64, 1500u64, 0u64, 0u64)
+	match ParseH264Sps(bombSps.ebsp.AsSlice(), limits) {
+		.Ok(_) => t.Fail("SPS resolution bomb must fail")
+		.Err(_) => {}
+	}
+
+	// SPS crop exceeding coded frame height (16x16 coded, cropBottom=8 -> 16 pixels cropped).
+	let badCropSps = BuildSyntheticSpsNalu(66u8, 30u8, 0u64, 0u64, 0u64, 8u64)
+	match ParseH264Sps(badCropSps.ebsp.AsSlice(), limits) {
+		.Ok(_) => t.Fail("SPS excessive crop must fail")
+		.Err(_) => {}
+	}
+
+	// IDR slice with illegal P slice_type must fail.
+	let okSpsNalu = BuildSyntheticSpsNalu(66u8, 30u8, 3u64, 3u64, 0u64, 0u64)
+	let okPpsNalu = BuildSyntheticPpsNalu(0u64, 0u64, false)
+	let okSps = match ParseH264Sps(okSpsNalu.ebsp.AsSlice(), limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let okPps = match ParseH264Pps(okPpsNalu.ebsp.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let badIdr = BuildSyntheticSliceNalu(H264_NAL_IDR, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+	match ParseH264SliceHeader(badIdr.ebsp.AsSlice(), okSps, okPps) {
+		.Ok(_) => t.Fail("IDR with P slice_type must fail")
+		.Err(_) => {}
+	}
+
+	// Truncated SPS/PPS/Slice at 0..6 bytes.
+	for sz in [0, 1, 2, 3, 4, 5] {
+		if sz < okSpsNalu.ebsp.Len() {
+			match ParseH264Sps(okSpsNalu.ebsp.AsSlice()[0..sz], limits) {
+				.Ok(_) => t.Fail("truncated SPS len=${sz} must fail")
+				.Err(_) => {}
+			}
+		}
+		if sz < okPpsNalu.ebsp.Len() {
+			match ParseH264Pps(okPpsNalu.ebsp.AsSlice()[0..sz]) {
+				.Ok(_) => t.Fail("truncated PPS len=${sz} must fail")
+				.Err(_) => {}
+			}
+		}
+	}
+}

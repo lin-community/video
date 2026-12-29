@@ -12,7 +12,7 @@ Pure-Lin, zero-dependency video codec core (`lin-community/video`). Portable acr
 
 ```toml
 [dependencies]
-"lin-community/video" = "0.1.1"
+"lin-community/video" = "0.1.2"
 ```
 
 ## Implemented Features
@@ -45,6 +45,18 @@ To avoid ambiguity for production users, the exact wire compatibility boundaries
 | **VP8 Frame Tag, Header, DSP & Bool Coder** | Exact RFC 6386 §7 / §9.1 / §12 / §14 / §15 math and header framing (`ParseVp8FrameTag`, `ParseVp8InterHeader`) | Validates start code `0x9D 0x01 0x2A`, 14-bit dimensions, partition-0 bounds, and token truncation (`Vp8BoolDecoder.IsTruncated()`). |
 | **VP8 Token / Mode Partition Coding** | **Self-consistent** (`EncodeVp8Keyframe`/`Vp8Encoder` ↔ `DecodeVp8Keyframe`/`Vp8Decoder`) — **NOT `libvpx`/`ffmpeg` §13.5 bitstream-interoperable** | Uses simplified signed-magnitude coefficient coding and single token partition (`log2_nbr_of_dct_partitions == 0`). External bitstreams using `segmentation_enabled = 1` or multi-partition token streams (`log2_nbr_of_dct_partitions > 0`) fail closed with `VideoErrorKind.Unsupported`. |
 | **H.264 / AVC Annex-B** | Interoperable Annex-B NAL / RBSP / SPS / PPS / Slice header parser & packetizer | Header/container parsing & packetization only; macroblock CABAC/CAVLC pixel decoding is out of scope for `v0.1.x`. |
+
+### Benchmarks
+
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench --opt speed --samples 5 --time 300ms .`):
+
+| Benchmark | `0.1.1` | `0.1.2` | Speedup | Throughput | Alloc (`0.1.2`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchVp8Idct4x4Batch` | 14.7 us | **9.1 us** | **1.62×** | - | 0 B / 0a |
+| `BenchIvfRoundTrip10Frames` | 5.0 us | **3.7 us** | **1.35×** | **659.7 MB/s** | 5.9 KB / 24a |
+| `BenchYuv420pToRgba1080p` | 14.9 ms | **11.2 ms** | **1.33×** | **705.9 MB/s** | 0 B / 0a |
+| `BenchRgbaToYuv420p1080p` | 12.4 ms | **10.2 ms** | **1.22×** | **779.1 MB/s** | 0 B / 0a |
+| `BenchVp8EncodeDecode128x96` | 1.7 ms | **1.5 ms** | **1.13×** | 7.6 MB/s | **52.1 KB / 17a** |
 
 ### Roadmap
 - Full external `libvpx`/`ffmpeg` VP8 bitstream interoperability (RFC 6386 §13.5 1,056-entry default coefficient probability tree, segmentation, and multi-partition token decoding) and full H.264/HEVC/AV1 pixel decoding remain future milestones.

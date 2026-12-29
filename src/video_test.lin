@@ -467,7 +467,7 @@ fun BuildSyntheticVp8KeyframeHeader(w: I64, h: I64, segEnabled: Bool, log2Parts:
 
 @Test
 fun TestVersionAndVp8KeyframeTruncationAndUnsupportedBoundaries(t: ^testing.Test) {
-	t.Equal(VERSION, "0.1.1")
+	t.Equal(VERSION, "0.1.2")
 	let limits = VideoLimits.Default()
 	let src = MakeTestGradientFrame(32, 32)
 	let bit = match EncodeVp8Keyframe(src, Vp8EncodeOptions.Default(), limits) {
@@ -708,6 +708,126 @@ fun VideoCodecWorker(salt: I64) -> Bool {
 	}
 }
 
+@Test
+fun TestSimdColorBitExactParityAcrossOddEvenDimensions(t: ^testing.Test) {
+	let limits = VideoLimits.Default()
+	let dims: Slice[I64] = [1, 1, 3, 3, 4, 4, 5, 3, 6, 5, 17, 15]
+	var di: I64 = 0
+	for di < dims.Len() {
+		let w = dims[di]
+		let h = dims[di + 1]
+		let fr = match Yuv420pFrame.New(w, h, limits) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let yVals: Slice[U8] = [0u8, 15u8, 16u8, 128u8, 235u8, 255u8]
+		let uvVals: Slice[U8] = [0u8, 16u8, 128u8, 240u8, 255u8]
+		var i: I64 = 0
+		for i < fr.y.Len() {
+			fr.y[i] = yVals[i % yVals.Len()]
+			i += 1
+		}
+		i = 0
+		for i < fr.u.Len() {
+			fr.u[i] = uvVals[i % uvVals.Len()]
+			fr.v[i] = uvVals[(i * 3 + 1) % uvVals.Len()]
+			i += 1
+		}
+		let cw = ChromaDim(w)
+		var mode: I64 = 0
+		for mode < 2 {
+			let cs: ColorSpace = if mode == 0 { .Bt601 } else { .Bt709 }
+			let rV = if mode == 0 { 409 } else { 459 }
+			let gU = if mode == 0 { -100 } else { -55 }
+			let gV = if mode == 0 { -208 } else { -136 }
+			let bU = if mode == 0 { 516 } else { 541 }
+			let rgba = match Yuv420pToRgba(fr, cs) {
+				.Ok(v) => v
+				.Err(e) => {
+					t.Fail(e.ToString())
+					return
+				}
+			}
+			var r: I64 = 0
+			for r < h {
+				var c: I64 = 0
+				for c < w {
+					let y0 = fr.y[r * w + c] as I64 - 16
+					let cv = (if y0 < 0 { 0 } else { y0 }) * 298
+					let uvIdx = (r >> 1) * cw + (c >> 1)
+					let u = fr.u[uvIdx] as I64 - 128
+					let v = fr.v[uvIdx] as I64 - 128
+					let off = (r * w + c) * 4
+					t.Equal(rgba[off], ClampByte((cv + rV * v + 128) >> 8))
+					t.Equal(rgba[off + 1], ClampByte((cv + gU * u + gV * v + 128) >> 8))
+					t.Equal(rgba[off + 2], ClampByte((cv + bU * u + 128) >> 8))
+					t.Equal(rgba[off + 3], 255u8)
+					c += 1
+				}
+				r += 1
+			}
+			// Verify RgbaToYuv420p matches integer reference bit-for-bit on the generated RGBA buffer.
+			let yR = if mode == 0 { 66 } else { 47 }
+			let yG = if mode == 0 { 129 } else { 157 }
+			let yB = if mode == 0 { 25 } else { 16 }
+			let uR = if mode == 0 { -38 } else { -26 }
+			let uG = if mode == 0 { -74 } else { -87 }
+			let uB = 112
+			let vR = 112
+			let vG = if mode == 0 { -94 } else { -102 }
+			let vB = if mode == 0 { -18 } else { -10 }
+			let yuv = match RgbaToYuv420p(rgba.AsSlice(), w, h, cs, limits) {
+				.Ok(v) => v
+				.Err(e) => {
+					t.Fail(e.ToString())
+					return
+				}
+			}
+			r = 0
+			for r < h {
+				var c: I64 = 0
+				for c < w {
+					let off = (r * w + c) * 4
+					let refY = ClampByte(((yR * rgba[off] as I64 + yG * rgba[off + 1] as I64 + yB * rgba[off + 2] as I64 + 128) >> 8) + 16)
+					t.Equal(yuv.y[r * w + c], refY)
+					c += 1
+				}
+				r += 1
+			}
+			let ch = ChromaDim(h)
+			var cy: I64 = 0
+			for cy < ch {
+				let r0 = cy * 2
+				let r1 = if r0 + 1 < h { r0 + 1 } else { r0 }
+				var cx: I64 = 0
+				for cx < cw {
+					let c0 = cx * 2
+					let c1 = if c0 + 1 < w { c0 + 1 } else { c0 }
+					let o00 = (r0 * w + c0) * 4
+					let o01 = (r0 * w + c1) * 4
+					let o10 = (r1 * w + c0) * 4
+					let o11 = (r1 * w + c1) * 4
+					let rAvg = (rgba[o00] as I64 + rgba[o01] as I64 + rgba[o10] as I64 + rgba[o11] as I64 + 2) >> 2
+					let gAvg = (rgba[o00 + 1] as I64 + rgba[o01 + 1] as I64 + rgba[o10 + 1] as I64 +
+						rgba[o11 + 1] as I64 + 2) >> 2
+					let bAvg = (rgba[o00 + 2] as I64 + rgba[o01 + 2] as I64 + rgba[o10 + 2] as I64 +
+						rgba[o11 + 2] as I64 + 2) >> 2
+					t.Equal(yuv.u[cy * cw + cx], ClampByte(((uR * rAvg + uG * gAvg + uB * bAvg + 128) >> 8) + 128))
+					t.Equal(yuv.v[cy * cw + cx], ClampByte(((vR * rAvg + vG * gAvg + vB * bAvg + 128) >> 8) + 128))
+					cx += 1
+				}
+				cy += 1
+			}
+			mode += 1
+		}
+		di += 2
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentVideoEncodeDecodeRace(t: ^testing.Test) {
 	let tasks: List[Task[Bool]] = []

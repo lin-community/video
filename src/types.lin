@@ -1,7 +1,9 @@
 //! Pure-Lin video codec core types, error definitions, and anti-DoS resource limits.
 
+import core.mem
+
 /// Package version synchronized with `lin.toml`.
-pub const VERSION: String = "0.1.1"
+pub const VERSION: String = "0.1.2"
 
 /// Error category returned by `video` container, color, and codec operations.
 pub enum VideoErrorKind {
@@ -176,6 +178,7 @@ def Yuv420pFrame {
 }
 
 /// Computes `(dim + 1) / 2` for positive video dimensions without overflow.
+@Inline
 @NoGC
 fun ChromaDim(dim: I64) -> I64 {
 	if dim <= 0 {
@@ -198,17 +201,19 @@ fun ValidateDimensions(width: I64, height: I64, limits: VideoLimits) -> Unit ! V
 	.Ok(.())
 }
 
+@Inline
 @NoGC
 fun ClampByte(v: I64) -> U8 {
-	if v < 0 {
-		0u8
-	} else if v > 255 {
-		255u8
-	} else {
+	if v as U64 <= 255u64 {
 		v as U8
+	} else if v < 0 {
+		0u8
+	} else {
+		255u8
 	}
 }
 
+@Inline
 @NoGC
 fun ClampI64(v: I64, lo: I64, hi: I64) -> I64 {
 	if v < lo {
@@ -230,28 +235,26 @@ fun AllocFilledU8(count: I64, fill: U8) -> List[U8] {
 	fixed (out) {
 		// SAFETY: `out` is pinned with length `count`.
 		unsafe {
-			let p = out.AsPtr()
-			var i: I64 = 0
-			for i < count {
-				*(p + i) = fill
-				i += 1
-			}
+			mem.Set(out.AsPtr(), fill, count)
 		}
 	}
 	out
 }
 
+@Inline
 @NoGC
 fun ReadLeU16Slice(data: Slice[U8], off: I64) -> I64 {
 	(data[off] as I64) | ((data[off + 1] as I64) << 8)
 }
 
+@Inline
 @NoGC
 fun ReadLeU32Slice(data: Slice[U8], off: I64) -> U32 {
 	(data[off] as U32) | ((data[off + 1] as U32) << 8u32) | ((data[off + 2] as U32) << 16u32) |
 		((data[off + 3] as U32) << 24u32)
 }
 
+@Inline
 @NoGC
 fun ReadLeU64Slice(data: Slice[U8], off: I64) -> U64 {
 	let lo = ReadLeU32Slice(data, off) as U64
@@ -259,11 +262,13 @@ fun ReadLeU64Slice(data: Slice[U8], off: I64) -> U64 {
 	lo | (hi << 32u64)
 }
 
+@Inline
 fun AppendLeU16(var out: List[U8], v: I64) {
 	out.Push((v & 0xFF) as U8)
 	out.Push(((v >> 8) & 0xFF) as U8)
 }
 
+@Inline
 fun AppendLeU32(var out: List[U8], v: U32) {
 	out.Push((v & 0xFFu32) as U8)
 	out.Push(((v >> 8u32) & 0xFFu32) as U8)
@@ -271,6 +276,7 @@ fun AppendLeU32(var out: List[U8], v: U32) {
 	out.Push(((v >> 24u32) & 0xFFu32) as U8)
 }
 
+@Inline
 fun AppendLeU64(var out: List[U8], v: U64) {
 	AppendLeU32(var out, (v & 0xFFFFFFFFu64) as U32)
 	AppendLeU32(var out, (v >> 32u64) as U32)

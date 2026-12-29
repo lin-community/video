@@ -52,14 +52,13 @@ def Vp8BoolDecoder {
 		let p = ClampI64(prob, 1, 255) as U32
 		let split = 1u32 + (((self.range - 1u32) * p) >> 8u32)
 		let bigSplit = split << 8u32
-		let range0 = split
 		var bit = false
 		if self.value >= bigSplit {
 			bit = true
-			self.range = self.range - range0
+			self.range = self.range - split
 			self.value = self.value - bigSplit
 		} else {
-			self.range = range0
+			self.range = split
 		}
 		for self.range < 128u32 {
 			self.range = self.range << 1u32
@@ -79,12 +78,14 @@ def Vp8BoolDecoder {
 	}
 
 	/// Reads one equiprobable bit (`prob = 128`).
+	@Inline
 	@NoGC
 	pub fun ReadFlag(var self) -> Bool {
 		self.ReadBool(128)
 	}
 
 	/// Reads an unsigned `bits`-wide MSB-first literal (`0 <= bits <= 32`).
+	@Inline
 	@NoGC
 	pub fun ReadLiteral(var self, bits: I64) -> U32 {
 		var val: U32 = 0u32
@@ -175,11 +176,13 @@ def Vp8BoolEncoder {
 	}
 
 	/// Encodes one equiprobable bit (`prob = 128`).
+	@Inline
 	pub fun WriteFlag(var self, bit: Bool) {
 		self.WriteBool(bit, 128)
 	}
 
 	/// Encodes an unsigned `bits`-wide MSB-first literal.
+	@Inline
 	pub fun WriteLiteral(var self, val: U32, bits: I64) {
 		var i = bits - 1
 		for i >= 0 {

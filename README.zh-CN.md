@@ -12,7 +12,7 @@
 
 ```toml
 [dependencies]
-"lin-community/video" = "0.1.1"
+"lin-community/video" = "0.1.2"
 ```
 
 ## 已实现功能
@@ -45,6 +45,18 @@
 | **VP8 帧标签、头结构、DSP 与布尔算术编解码** | 精确遵循 RFC 6386 §7 / §9.1 / §12 / §14 / §15 数学与帧头格式（`ParseVp8FrameTag`、`ParseVp8InterHeader`） | 严格校验 `0x9D 0x01 0x2A` 起始码、14-bit 分辨率、分区 0 边界及令牌流截断（`Vp8BoolDecoder.IsTruncated()`）。 |
 | **VP8 令牌与模式分区编码** | **库内自洽互通**（`EncodeVp8Keyframe`/`Vp8Encoder` ↔ `DecodeVp8Keyframe`/`Vp8Decoder`）——**暂不与外部 `libvpx`/`ffmpeg` §13.5 码流互通** | 使用简化有符号幅度系数编码与单令牌分区（`log2_nbr_of_dct_partitions == 0`）。遇到外部码流的 `segmentation_enabled = 1` 或多令牌分区（`log2_nbr_of_dct_partitions > 0`）时，明确以 `VideoErrorKind.Unsupported` 拒绝。 |
 | **H.264 / AVC Annex-B** | 完整互通的 Annex-B NAL / RBSP / SPS / PPS / Slice 头解析与封包 | 仅做码流结构解析与封包，不包含宏块级 CABAC/CAVLC 像素解码。 |
+
+### 基准测试
+
+实测环境：Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench --opt speed --samples 5 --time 300ms .`）：
+
+| 基准项 | `0.1.1` | `0.1.2` | 加速比 | 吞吐量 | 内存分配（`0.1.2`） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchVp8Idct4x4Batch` | 14.7 us | **9.1 us** | **1.62×** | - | 0 B / 0a |
+| `BenchIvfRoundTrip10Frames` | 5.0 us | **3.7 us** | **1.35×** | **659.7 MB/s** | 5.9 KB / 24a |
+| `BenchYuv420pToRgba1080p` | 14.9 ms | **11.2 ms** | **1.33×** | **705.9 MB/s** | 0 B / 0a |
+| `BenchRgbaToYuv420p1080p` | 12.4 ms | **10.2 ms** | **1.22×** | **779.1 MB/s** | 0 B / 0a |
+| `BenchVp8EncodeDecode128x96` | 1.7 ms | **1.5 ms** | **1.13×** | 7.6 MB/s | **52.1 KB / 17a** |
 
 ### 路线图
 - 与外部 `libvpx`/`ffmpeg` VP8 比特流完全互通（RFC 6386 §13.5 1,056 项默认系数概率树、segmentation、多分区令牌解码）及完整 H.264/HEVC/AV1 像素级解码留待后续版本。

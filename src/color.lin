@@ -1,7 +1,9 @@
 //! `@NoGC` BT.601 and BT.709 limited-range YUV420p <-> RGBA8 conversion kernels.
 //!
-//! Uses `fixed` raw pointer loops with 2x2 chroma sharing and zero heap allocation
-//! in the `*Into` entry points.
+//! Uses `fixed` raw pointer loops with 2x2 chroma sharing, SIMD `F32x4` clamped
+//! channel math, and zero heap allocation in the `*Into` entry points.
+
+import core.simd
 
 /// Converts `frame` (limited-range BT.601 or BT.709 YUV420p) into tightly packed RGBA8 bytes in `out`.
 pub fun Yuv420pToRgbaInto(frame: Yuv420pFrame, cs: ColorSpace, var out: List[U8]) -> Unit ! VideoError {
@@ -37,12 +39,10 @@ pub fun Yuv420pToRgbaInto(frame: Yuv420pFrame, cs: ColorSpace, var out: List[U8]
 					h,
 					cw,
 					298,
-					0,
 					409,
 					-100,
 					-208,
 					516,
-					0,
 				)
 				.Bt709 => Yuv420pToRgbaKernelPtr(
 					out.AsPtr(),
@@ -53,12 +53,10 @@ pub fun Yuv420pToRgbaInto(frame: Yuv420pFrame, cs: ColorSpace, var out: List[U8]
 					h,
 					cw,
 					298,
-					0,
 					459,
 					-55,
 					-136,
 					541,
-					0,
 				)
 			}
 		}
@@ -73,6 +71,12 @@ pub fun Yuv420pToRgba(frame: Yuv420pFrame, cs: ColorSpace) -> List[U8] ! VideoEr
 	.Ok(out)
 }
 
+@Inline
+@NoGC
+fun IsLittleEndianArch() -> Bool {
+	BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32
+}
+
 @NoGC
 // SAFETY: caller guarantees `dst` holds `w*h*4`, `yPtr` holds `w*h`, `uPtr`/`vPtr` hold `cw*((h+1)/2)`.
 unsafe fun Yuv420pToRgbaKernelPtr(
@@ -84,22 +88,87 @@ unsafe fun Yuv420pToRgbaKernelPtr(
 	h: I64,
 	cw: I64,
 	cy: I64,
-	_rU: I64,
 	rV: I64,
 	gU: I64,
 	gV: I64,
 	bU: I64,
-	_bV: I64,
 ) {
+	let le = IsLittleEndianArch() && ((dst as USize) & (3 as USize)) == 0 as USize
+	let dStride = w * 4
+	let vZero = simd.F32x4.Zero()
+	let v16 = simd.F32x4.Splat(16.0 as F32)
+	let v255 = simd.F32x4.Splat(255.0 as F32)
+	let vCyScaled = simd.F32x4.Splat(cy as F32 * 0.00390625 as F32)
 	// SAFETY: caller pins all plane buffers and guarantees lengths >= w*h (Y), cw*ch (U/V), and w*h*4 (RGBA).
 	unsafe {
 		var row: I64 = 0
+		if le {
+			// SIMD 2x2 paired-row kernel: processes all 4 pixels of a 2x2 chroma block in one F32x4 vector.
+			// Multiplying by 2^-8 (0.00390625) shifts only the IEEE-754 exponent, remaining bit-exact with `(c + add) >> 8`.
+			for row + 2 <= h {
+				let yRow0 = yPtr + row * w
+				let yRow1 = yRow0 + w
+				let uvOff = (row >> 1) * cw
+				let uRow = uPtr + uvOff
+				let vRow = vPtr + uvOff
+				let dRow0 = (dst + row * dStride) as *U32
+				let dRow1 = (dst + (row + 1) * dStride) as *U32
+				var col: I64 = 0
+				var uvCol: I64 = 0
+				for col + 2 <= w {
+					let u = *(uRow + uvCol) as I64 - 128
+					let v = *(vRow + uvCol) as I64 - 128
+					let rAdd = simd.F32x4.Splat((rV * v + 128) as F32 * 0.00390625 as F32)
+					let gAdd = simd.F32x4.Splat((gU * u + gV * v + 128) as F32 * 0.00390625 as F32)
+					let bAdd = simd.F32x4.Splat((bU * u + 128) as F32 * 0.00390625 as F32)
+
+					let yVec = simd.F32x4{
+						x0: *(yRow0 + col) as F32
+						x1: *(yRow0 + col + 1) as F32
+						x2: *(yRow1 + col) as F32
+						x3: *(yRow1 + col + 1) as F32
+					}
+					let cVec = yVec.Sub(v16).Max(vZero).Mul(vCyScaled)
+					let rVec = cVec.Add(rAdd).Max(vZero).Min(v255)
+					let gVec = cVec.Add(gAdd).Max(vZero).Min(v255)
+					let bVec = cVec.Add(bAdd).Max(vZero).Min(v255)
+
+					*(dRow0 + col) = (rVec.x0 as U32) | ((gVec.x0 as U32) << 8u32) | ((bVec.x0 as U32) << 16u32) | 0xFF000000u32
+					*(dRow0 + col + 1) = (rVec.x1 as U32) | ((gVec.x1 as U32) << 8u32) | ((bVec.x1 as U32) << 16u32) | 0xFF000000u32
+					*(dRow1 + col) = (rVec.x2 as U32) | ((gVec.x2 as U32) << 8u32) | ((bVec.x2 as U32) << 16u32) | 0xFF000000u32
+					*(dRow1 + col + 1) = (rVec.x3 as U32) | ((gVec.x3 as U32) << 8u32) | ((bVec.x3 as U32) << 16u32) | 0xFF000000u32
+
+					col += 2
+					uvCol += 1
+				}
+				if col < w {
+					let u = *(uRow + uvCol) as I64 - 128
+					let v = *(vRow + uvCol) as I64 - 128
+					let rAdd = rV * v + 128
+					let gAdd = gU * u + gV * v + 128
+					let bAdd = bU * u + 128
+
+					let y00 = *(yRow0 + col) as I64 - 16
+					let c00 = (if y00 < 0 { 0 } else { y00 }) * cy
+					*(dRow0 + col) = (ClampByte((c00 + rAdd) >> 8) as U32) |
+						((ClampByte((c00 + gAdd) >> 8) as U32) << 8u32) |
+						((ClampByte((c00 + bAdd) >> 8) as U32) << 16u32) | 0xFF000000u32
+
+					let y10 = *(yRow1 + col) as I64 - 16
+					let c10 = (if y10 < 0 { 0 } else { y10 }) * cy
+					*(dRow1 + col) = (ClampByte((c10 + rAdd) >> 8) as U32) |
+						((ClampByte((c10 + gAdd) >> 8) as U32) << 8u32) |
+						((ClampByte((c10 + bAdd) >> 8) as U32) << 16u32) | 0xFF000000u32
+				}
+				row += 2
+			}
+		}
 		for row < h {
 			let yRow = yPtr + row * w
 			let uvRow = (row >> 1) * cw
 			let uRow = uPtr + uvRow
 			let vRow = vPtr + uvRow
-			let dRow = dst + row * w * 4
+			let dRow = dst + row * dStride
 			var col: I64 = 0
 			for col + 2 <= w {
 				let uvCol = col >> 1
@@ -187,7 +256,7 @@ pub fun RgbaToYuv420pInto(
 		// `uBuf.Len() == vBuf.Len() == cw*ch`.
 		unsafe {
 			match cs {
-				.Bt601 => RgbaToYuv420pKernelPtr(
+				.Bt601 => RgbaToYuv420pBt601Ptr(
 					rgba.AsPtr(),
 					yBuf.AsPtr(),
 					uBuf.AsPtr(),
@@ -195,17 +264,8 @@ pub fun RgbaToYuv420pInto(
 					width,
 					height,
 					cw,
-					66,
-					129,
-					25,
-					-38,
-					-74,
-					112,
-					112,
-					-94,
-					-18,
 				)
-				.Bt709 => RgbaToYuv420pKernelPtr(
+				.Bt709 => RgbaToYuv420pBt709Ptr(
 					rgba.AsPtr(),
 					yBuf.AsPtr(),
 					uBuf.AsPtr(),
@@ -213,15 +273,6 @@ pub fun RgbaToYuv420pInto(
 					width,
 					height,
 					cw,
-					47,
-					157,
-					16,
-					-26,
-					-87,
-					112,
-					112,
-					-102,
-					-10,
 				)
 			}
 		}
@@ -251,67 +302,231 @@ pub fun RgbaToYuv420p(
 
 @NoGC
 // SAFETY: caller guarantees `src` holds `w*h*4`, `yPtr` holds `w*h`, `uPtr`/`vPtr` hold `cw*((h+1)/2)`.
-unsafe fun RgbaToYuv420pKernelPtr(
-	src: *U8,
-	yPtr: *U8,
-	uPtr: *U8,
-	vPtr: *U8,
-	w: I64,
-	h: I64,
-	cw: I64,
-	yR: I64,
-	yG: I64,
-	yB: I64,
-	uR: I64,
-	uG: I64,
-	uB: I64,
-	vR: I64,
-	vG: I64,
-	vB: I64,
-) {
-	// SAFETY: caller pins all plane buffers and guarantees lengths >= w*h*4 (RGBA), w*h (Y), and cw*ch (U/V).
+unsafe fun RgbaToYuv420pBt601Ptr(src: *U8, yPtr: *U8, uPtr: *U8, vPtr: *U8, w: I64, h: I64, cw: I64) {
+	let stride = w * 4
+	let vYR = simd.F32x4.Splat(66.0 as F32 * 0.00390625 as F32)
+	let vYG = simd.F32x4.Splat(129.0 as F32 * 0.00390625 as F32)
+	let vYB = simd.F32x4.Splat(25.0 as F32 * 0.00390625 as F32)
+	let vYOff = simd.F32x4.Splat(16.5 as F32)
+	// Limited-range BT.601 outputs are mathematically bounded in [16..240] for all R,G,B in [0..255],
+	// and exact 2^-8 scaling keeps F32x4 FMA bit-identical to `((66*r + 129*g + 25*b + 128) >> 8) + 16`.
+	// SAFETY: caller pins all plane buffers with verified lengths.
 	unsafe {
-		let stride = w * 4
 		var row: I64 = 0
-		for row < h {
-			let sRow = src + row * stride
-			let yRow = yPtr + row * w
-			var col: I64 = 0
-			for col < w {
-				let sp = sRow + col * 4
-				let r = *sp as I64
-				let g = *(sp + 1) as I64
-				let b = *(sp + 2) as I64
-				*(yRow + col) = ClampByte(((yR * r + yG * g + yB * b + 128) >> 8) + 16)
-				col += 1
-			}
-			row += 1
-		}
 		var cy: I64 = 0
-		let ch = (h - 1) / 2 + 1
-		for cy < ch {
-			let r0 = cy * 2
-			let r1 = if r0 + 1 < h { r0 + 1 } else { r0 }
-			let sRow0 = src + r0 * stride
-			let sRow1 = src + r1 * stride
+		for row + 2 <= h {
+			let sRow0 = src + row * stride
+			let sRow1 = sRow0 + stride
+			let yRow0 = yPtr + row * w
+			let yRow1 = yRow0 + w
 			let uRow = uPtr + cy * cw
 			let vRow = vPtr + cy * cw
+			var col: I64 = 0
 			var cx: I64 = 0
-			for cx < cw {
-				let c0 = cx * 2
-				let c1 = if c0 + 1 < w { c0 + 1 } else { c0 }
-				let p00 = sRow0 + c0 * 4
-				let p10 = sRow0 + c1 * 4
-				let p01 = sRow1 + c0 * 4
-				let p11 = sRow1 + c1 * 4
-				let rAvg = (*p00 as I64 + *p10 as I64 + *p01 as I64 + *p11 as I64 + 2) >> 2
-				let gAvg = (*(p00 + 1) as I64 + *(p10 + 1) as I64 + *(p01 + 1) as I64 + *(p11 + 1) as I64 + 2) >> 2
-				let bAvg = (*(p00 + 2) as I64 + *(p10 + 2) as I64 + *(p01 + 2) as I64 + *(p11 + 2) as I64 + 2) >> 2
-				*(uRow + cx) = ClampByte(((uR * rAvg + uG * gAvg + uB * bAvg + 128) >> 8) + 128)
-				*(vRow + cx) = ClampByte(((vR * rAvg + vG * gAvg + vB * bAvg + 128) >> 8) + 128)
+			for col + 2 <= w {
+				let p00 = sRow0 + col * 4
+				let p10 = sRow1 + col * 4
+				let rVec = simd.F32x4{
+					x0: *p00 as F32
+					x1: *(p00 + 4) as F32
+					x2: *p10 as F32
+					x3: *(p10 + 4) as F32
+				}
+				let gVec = simd.F32x4{
+					x0: *(p00 + 1) as F32
+					x1: *(p00 + 5) as F32
+					x2: *(p10 + 1) as F32
+					x3: *(p10 + 5) as F32
+				}
+				let bVec = simd.F32x4{
+					x0: *(p00 + 2) as F32
+					x1: *(p00 + 6) as F32
+					x2: *(p10 + 2) as F32
+					x3: *(p10 + 6) as F32
+				}
+				let yVec = bVec.Fma(vYB, gVec.Fma(vYG, rVec.Fma(vYR, vYOff)))
+				*(yRow0 + col) = yVec.x0 as U8
+				*(yRow0 + col + 1) = yVec.x1 as U8
+				*(yRow1 + col) = yVec.x2 as U8
+				*(yRow1 + col + 1) = yVec.x3 as U8
+
+				let rAvg = ((rVec.Sum() + 2.0 as F32) * 0.25 as F32) as I64
+				let gAvg = ((gVec.Sum() + 2.0 as F32) * 0.25 as F32) as I64
+				let bAvg = ((bVec.Sum() + 2.0 as F32) * 0.25 as F32) as I64
+				*(uRow + cx) = ((-38 * rAvg - 74 * gAvg + 112 * bAvg + 32896) >> 8) as U8
+				*(vRow + cx) = ((112 * rAvg - 94 * gAvg - 18 * bAvg + 32896) >> 8) as U8
+				col += 2
 				cx += 1
 			}
+			if col < w {
+				let p00 = sRow0 + col * 4
+				let p10 = sRow1 + col * 4
+				let r00 = *p00 as I64
+				let g00 = *(p00 + 1) as I64
+				let b00 = *(p00 + 2) as I64
+				let r10 = *p10 as I64
+				let g10 = *(p10 + 1) as I64
+				let b10 = *(p10 + 2) as I64
+				*(yRow0 + col) = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as U8
+				*(yRow1 + col) = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as U8
+				let rAvg = (r00 + r10 + 1) >> 1
+				let gAvg = (g00 + g10 + 1) >> 1
+				let bAvg = (b00 + b10 + 1) >> 1
+				*(uRow + cx) = ((-38 * rAvg - 74 * gAvg + 112 * bAvg + 32896) >> 8) as U8
+				*(vRow + cx) = ((112 * rAvg - 94 * gAvg - 18 * bAvg + 32896) >> 8) as U8
+			}
+			row += 2
 			cy += 1
+		}
+		if row < h {
+			let sRow0 = src + row * stride
+			let yRow0 = yPtr + row * w
+			let uRow = uPtr + cy * cw
+			let vRow = vPtr + cy * cw
+			var col: I64 = 0
+			var cx: I64 = 0
+			for col + 2 <= w {
+				let p00 = sRow0 + col * 4
+				let r00 = *p00 as I64
+				let g00 = *(p00 + 1) as I64
+				let b00 = *(p00 + 2) as I64
+				let r01 = *(p00 + 4) as I64
+				let g01 = *(p00 + 5) as I64
+				let b01 = *(p00 + 6) as I64
+				*(yRow0 + col) = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as U8
+				*(yRow0 + col + 1) = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as U8
+				let rAvg = (r00 + r01 + 1) >> 1
+				let gAvg = (g00 + g01 + 1) >> 1
+				let bAvg = (b00 + b01 + 1) >> 1
+				*(uRow + cx) = ((-38 * rAvg - 74 * gAvg + 112 * bAvg + 32896) >> 8) as U8
+				*(vRow + cx) = ((112 * rAvg - 94 * gAvg - 18 * bAvg + 32896) >> 8) as U8
+				col += 2
+				cx += 1
+			}
+			if col < w {
+				let p00 = sRow0 + col * 4
+				let r00 = *p00 as I64
+				let g00 = *(p00 + 1) as I64
+				let b00 = *(p00 + 2) as I64
+				*(yRow0 + col) = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as U8
+				*(uRow + cx) = ((-38 * r00 - 74 * g00 + 112 * b00 + 32896) >> 8) as U8
+				*(vRow + cx) = ((112 * r00 - 94 * g00 - 18 * b00 + 32896) >> 8) as U8
+			}
+		}
+	}
+}
+
+@NoGC
+// SAFETY: caller guarantees `src` holds `w*h*4`, `yPtr` holds `w*h`, `uPtr`/`vPtr` hold `cw*((h+1)/2)`.
+unsafe fun RgbaToYuv420pBt709Ptr(src: *U8, yPtr: *U8, uPtr: *U8, vPtr: *U8, w: I64, h: I64, cw: I64) {
+	let stride = w * 4
+	let vYR = simd.F32x4.Splat(47.0 as F32 * 0.00390625 as F32)
+	let vYG = simd.F32x4.Splat(157.0 as F32 * 0.00390625 as F32)
+	let vYB = simd.F32x4.Splat(16.0 as F32 * 0.00390625 as F32)
+	let vYOff = simd.F32x4.Splat(16.5 as F32)
+	// Limited-range BT.709 outputs are mathematically bounded in [15..240] for all R,G,B in [0..255].
+	// SAFETY: caller pins all plane buffers with verified lengths.
+	unsafe {
+		var row: I64 = 0
+		var cy: I64 = 0
+		for row + 2 <= h {
+			let sRow0 = src + row * stride
+			let sRow1 = sRow0 + stride
+			let yRow0 = yPtr + row * w
+			let yRow1 = yRow0 + w
+			let uRow = uPtr + cy * cw
+			let vRow = vPtr + cy * cw
+			var col: I64 = 0
+			var cx: I64 = 0
+			for col + 2 <= w {
+				let p00 = sRow0 + col * 4
+				let p10 = sRow1 + col * 4
+				let rVec = simd.F32x4{
+					x0: *p00 as F32
+					x1: *(p00 + 4) as F32
+					x2: *p10 as F32
+					x3: *(p10 + 4) as F32
+				}
+				let gVec = simd.F32x4{
+					x0: *(p00 + 1) as F32
+					x1: *(p00 + 5) as F32
+					x2: *(p10 + 1) as F32
+					x3: *(p10 + 5) as F32
+				}
+				let bVec = simd.F32x4{
+					x0: *(p00 + 2) as F32
+					x1: *(p00 + 6) as F32
+					x2: *(p10 + 2) as F32
+					x3: *(p10 + 6) as F32
+				}
+				let yVec = bVec.Fma(vYB, gVec.Fma(vYG, rVec.Fma(vYR, vYOff)))
+				*(yRow0 + col) = yVec.x0 as U8
+				*(yRow0 + col + 1) = yVec.x1 as U8
+				*(yRow1 + col) = yVec.x2 as U8
+				*(yRow1 + col + 1) = yVec.x3 as U8
+
+				let rAvg = ((rVec.Sum() + 2.0 as F32) * 0.25 as F32) as I64
+				let gAvg = ((gVec.Sum() + 2.0 as F32) * 0.25 as F32) as I64
+				let bAvg = ((bVec.Sum() + 2.0 as F32) * 0.25 as F32) as I64
+				*(uRow + cx) = ((-26 * rAvg - 87 * gAvg + 112 * bAvg + 32896) >> 8) as U8
+				*(vRow + cx) = ((112 * rAvg - 102 * gAvg - 10 * bAvg + 32896) >> 8) as U8
+				col += 2
+				cx += 1
+			}
+			if col < w {
+				let p00 = sRow0 + col * 4
+				let p10 = sRow1 + col * 4
+				let r00 = *p00 as I64
+				let g00 = *(p00 + 1) as I64
+				let b00 = *(p00 + 2) as I64
+				let r10 = *p10 as I64
+				let g10 = *(p10 + 1) as I64
+				let b10 = *(p10 + 2) as I64
+				*(yRow0 + col) = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16) as U8
+				*(yRow1 + col) = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16) as U8
+				let rAvg = (r00 + r10 + 1) >> 1
+				let gAvg = (g00 + g10 + 1) >> 1
+				let bAvg = (b00 + b10 + 1) >> 1
+				*(uRow + cx) = ((-26 * rAvg - 87 * gAvg + 112 * bAvg + 32896) >> 8) as U8
+				*(vRow + cx) = ((112 * rAvg - 102 * gAvg - 10 * bAvg + 32896) >> 8) as U8
+			}
+			row += 2
+			cy += 1
+		}
+		if row < h {
+			let sRow0 = src + row * stride
+			let yRow0 = yPtr + row * w
+			let uRow = uPtr + cy * cw
+			let vRow = vPtr + cy * cw
+			var col: I64 = 0
+			var cx: I64 = 0
+			for col + 2 <= w {
+				let p00 = sRow0 + col * 4
+				let r00 = *p00 as I64
+				let g00 = *(p00 + 1) as I64
+				let b00 = *(p00 + 2) as I64
+				let r01 = *(p00 + 4) as I64
+				let g01 = *(p00 + 5) as I64
+				let b01 = *(p00 + 6) as I64
+				*(yRow0 + col) = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16) as U8
+				*(yRow0 + col + 1) = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16) as U8
+				let rAvg = (r00 + r01 + 1) >> 1
+				let gAvg = (g00 + g01 + 1) >> 1
+				let bAvg = (b00 + b01 + 1) >> 1
+				*(uRow + cx) = ((-26 * rAvg - 87 * gAvg + 112 * bAvg + 32896) >> 8) as U8
+				*(vRow + cx) = ((112 * rAvg - 102 * gAvg - 10 * bAvg + 32896) >> 8) as U8
+				col += 2
+				cx += 1
+			}
+			if col < w {
+				let p00 = sRow0 + col * 4
+				let r00 = *p00 as I64
+				let g00 = *(p00 + 1) as I64
+				let b00 = *(p00 + 2) as I64
+				*(yRow0 + col) = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16) as U8
+				*(uRow + cx) = ((-26 * r00 - 87 * g00 + 112 * b00 + 32896) >> 8) as U8
+				*(vRow + cx) = ((112 * r00 - 102 * g00 - 10 * b00 + 32896) >> 8) as U8
+			}
 		}
 	}
 }

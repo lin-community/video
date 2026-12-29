@@ -7,6 +7,8 @@
 /// loop filters, and a self-consistent keyframe encoder/decoder with simplified signed-coeff
 /// token coding (external `libvpx` §13.5 1,056-entry probability tree & P-frames planned for v0.2.0).
 
+import core.mem
+
 /// Parsed VP8 3-byte frame tag and 7-byte keyframe header (RFC 6386 §9.1).
 pub struct Vp8KeyframeHeader {
 	pub isKeyframe: Bool
@@ -88,6 +90,7 @@ pub fun ParseVp8FrameTag(data: Slice[U8], limits: VideoLimits) -> Vp8KeyframeHea
 	})
 }
 
+@Inline
 fun WriteSignedCoeff(var enc: Vp8BoolEncoder, v: I64, probNonZero: I64) {
 	if v == 0 {
 		enc.WriteBool(false, probNonZero)
@@ -100,27 +103,30 @@ fun WriteSignedCoeff(var enc: Vp8BoolEncoder, v: I64, probNonZero: I64) {
 		mag = 2048
 	}
 	if mag <= 4 {
-		enc.WriteBool(false, 128)
+		enc.WriteFlag(false)
 		enc.WriteLiteral((mag - 1) as U32, 2)
 	} else {
-		enc.WriteBool(true, 128)
+		enc.WriteFlag(true)
 		enc.WriteLiteral(mag as U32, 12)
 	}
-	enc.WriteBool(neg, 128)
+	enc.WriteFlag(neg)
 }
 
+@Inline
 fun ReadSignedCoeff(var dec: Vp8BoolDecoder, probNonZero: I64) -> I64 {
 	if !dec.ReadBool(probNonZero) {
 		return 0
 	}
-	let mag = if !dec.ReadBool(128) {
+	let mag = if !dec.ReadFlag() {
 		dec.ReadLiteral(2) as I64 + 1
 	} else {
 		dec.ReadLiteral(12) as I64
 	}
-	if dec.ReadBool(128) { -mag } else { mag }
+	if dec.ReadFlag() { -mag } else { mag }
 }
 
+@Inline
+@NoGC
 fun QuantizeDiv(v: I64, q: I64) -> I64 {
 	if q <= 0 {
 		return 0
@@ -172,16 +178,31 @@ pub fun EncodeVp8Keyframe(frame: Yuv420pFrame, opts: Vp8EncodeOptions, limits: V
 	let pcw = mbCols * 8
 	let pch = mbRows * 8
 
-	// Edge-replicate frame into macroblock-aligned working planes (reconstructed = encoder feedback).
-	let yPad = AllocFilledU8(pw * ph, 128u8)
-	let uPad = AllocFilledU8(pcw * pch, 128u8)
-	let vPad = AllocFilledU8(pcw * pch, 128u8)
+	// Reuse frame planes directly when already macroblock-aligned; otherwise edge-replicate.
+	let aligned = w == pw && h == ph && cw == pcw && ch == pch
+	let yPad = if aligned {
+		frame.y
+	} else {
+		AllocFilledU8(pw * ph, 128u8)
+	}
+	let uPad = if aligned {
+		frame.u
+	} else {
+		AllocFilledU8(pcw * pch, 128u8)
+	}
+	let vPad = if aligned {
+		frame.v
+	} else {
+		AllocFilledU8(pcw * pch, 128u8)
+	}
+	if !aligned {
+		CopyPlaneReplicate(yPad, pw, ph, frame.y, w, h)
+		CopyPlaneReplicate(uPad, pcw, pch, frame.u, cw, ch)
+		CopyPlaneReplicate(vPad, pcw, pch, frame.v, cw, ch)
+	}
 	let yRec = AllocFilledU8(pw * ph, 128u8)
 	let uRec = AllocFilledU8(pcw * pch, 128u8)
 	let vRec = AllocFilledU8(pcw * pch, 128u8)
-	CopyPlaneReplicate(yPad, pw, ph, frame.y, w, h)
-	CopyPlaneReplicate(uPad, pcw, pch, frame.u, cw, ch)
-	CopyPlaneReplicate(vPad, pcw, pch, frame.v, cw, ch)
 
 	let baseQ = Vp8QualityToQIndex(opts.quality)
 	let dq = Vp8ComputeDequant(baseQ, 0, 0, 0, 0, 0)
@@ -226,31 +247,10 @@ pub fun EncodeVp8Keyframe(frame: Yuv420pFrame, opts: Vp8EncodeOptions, limits: V
 			let hasAbove = my > 0
 			let hasLeft = mx > 0
 
-			// Pick best 16x16 luma mode by SAD against reconstructed neighbors.
-			var bestYMode = VP8_DC_PRED
-			var bestYSad: I64 = 0x7FFFFFFF
-			var mode: I64 = 0
-			for mode < 4 {
-				let sad = MeasureSquareModeSad(yPad, yRec, pw, yOff, 16, mode, hasAbove, hasLeft)
-				if sad < bestYSad {
-					bestYSad = sad
-					bestYMode = mode
-				}
-				mode += 1
-			}
-			// Pick best 8x8 chroma mode by combined U+V SAD.
-			var bestUvMode = VP8_DC_PRED
-			var bestUvSad: I64 = 0x7FFFFFFF
-			mode = 0
-			for mode < 4 {
-				let sadU = MeasureSquareModeSad(uPad, uRec, pcw, uvOff, 8, mode, hasAbove, hasLeft)
-				let sadV = MeasureSquareModeSad(vPad, vRec, pcw, uvOff, 8, mode, hasAbove, hasLeft)
-				if sadU + sadV < bestUvSad {
-					bestUvSad = sadU + sadV
-					bestUvMode = mode
-				}
-				mode += 1
-			}
+			// Pick best 16x16 luma mode by SAD against reconstructed neighbors (copies borders once).
+			let bestYMode = SelectBestLumaMode(yPad, yRec, pw, yOff, hasAbove, hasLeft)
+			// Pick best 8x8 chroma mode by combined U+V SAD (copies borders once).
+			let bestUvMode = SelectBestChromaMode(uPad, uRec, vPad, vRec, pcw, uvOff, hasAbove, hasLeft)
 
 			// Emit macroblock intra modes (2-bit uniform encoding for DC/V/H/TM).
 			hdrEnc.WriteLiteral(bestYMode as U32, 2)
@@ -398,9 +398,23 @@ pub fun DecodeVp8Keyframe(data: Slice[U8], limits: VideoLimits) -> Yuv420pFrame 
 	let ph = mbRows * 16
 	let pcw = mbCols * 8
 	let pch = mbRows * 8
-	let yRec = AllocFilledU8(pw * ph, 128u8)
-	let uRec = AllocFilledU8(pcw * pch, 128u8)
-	let vRec = AllocFilledU8(pcw * pch, 128u8)
+	let aligned = w == pw && h == ph && cw == pcw && ch == pch
+	var out = try Yuv420pFrame.New(w, h, limits)
+	let yRec = if aligned {
+		out.y
+	} else {
+		AllocFilledU8(pw * ph, 128u8)
+	}
+	let uRec = if aligned {
+		out.u
+	} else {
+		AllocFilledU8(pcw * pch, 128u8)
+	}
+	let vRec = if aligned {
+		out.v
+	} else {
+		AllocFilledU8(pcw * pch, 128u8)
+	}
 
 	var my: I64 = 0
 	for my < mbRows {
@@ -426,10 +440,11 @@ pub fun DecodeVp8Keyframe(data: Slice[U8], limits: VideoLimits) -> Yuv420pFrame 
 		my += 1
 	}
 
-	var out = try Yuv420pFrame.New(w, h, limits)
-	CopyPlaneCrop(out.y, w, h, yRec, pw, ph)
-	CopyPlaneCrop(out.u, cw, ch, uRec, pcw, pch)
-	CopyPlaneCrop(out.v, cw, ch, vRec, pcw, pch)
+	if !aligned {
+		CopyPlaneCrop(out.y, w, h, yRec, pw, ph)
+		CopyPlaneCrop(out.u, cw, ch, uRec, pcw, pch)
+		CopyPlaneCrop(out.v, cw, ch, vRec, pcw, pch)
+	}
 	if filterLevel > 0 {
 		Vp8ApplyLoopFilter(var out, simpleFilter, filterLevel, sharpness)
 	}
@@ -480,35 +495,27 @@ fun CopyPlaneCrop(dst: List[U8], dw: I64, dh: I64, src: List[U8], sw: I64, _sh: 
 	}
 }
 
-fun MeasureSquareModeSad(
-	src: List[U8],
-	rec: List[U8],
-	stride: I64,
-	off: I64,
-	size: I64,
-	mode: I64,
-	hasAbove: Bool,
-	hasLeft: Bool,
-) -> I64 {
-	var res: I64 = 0
+fun SelectBestLumaMode(src: List[U8], rec: List[U8], stride: I64, off: I64, hasAbove: Bool, hasLeft: Bool) -> I64 {
+	var bestMode = VP8_DC_PRED
+	var bestSad: I64 = 0x7FFFFFFF
 	fixed (src, rec) {
-		// SAFETY: caller guarantees `off` points to a valid `size x size` block inside `src` and `rec`.
+		// SAFETY: caller guarantees `off` points to a valid 16x16 block inside `src` and `rec`,
+		// and `tmp` border/body slots used by Vp8PredictSquarePtr are initialized before read.
 		unsafe {
 			let rp = rec.AsPtr() + off
 			let sp = src.AsPtr() + off
-			// Build prediction inside a scratch block with neighbor borders copied from `rec`.
-			let tmp: Array[U8, 289] = Array.Zero()
+			let tmp: Array[U8, 289] = mem.Uninit[Array[U8, 289]]()
 			let tp = tmp.AsPtr() + 18
 			if hasAbove {
 				var c: I64 = 0
-				for c < size {
+				for c < 16 {
 					*(tp - 17 + c) = *(rp - stride + c)
 					c += 1
 				}
 			}
 			if hasLeft {
 				var r: I64 = 0
-				for r < size {
+				for r < 16 {
 					*(tp + r * 17 - 1) = *(rp + r * stride - 1)
 					r += 1
 				}
@@ -516,11 +523,79 @@ fun MeasureSquareModeSad(
 			if hasAbove && hasLeft {
 				*(tp - 18) = *(rp - stride - 1)
 			}
-			Vp8PredictSquarePtr(tp, 17, size, mode, hasAbove, hasLeft)
-			res = BlockSadPtr(sp, stride, tp, 17, size)
+			var mode: I64 = 0
+			for mode < 4 {
+				Vp8PredictSquarePtr(tp, 17, 16, mode, hasAbove, hasLeft)
+				let sad = BlockSadPtr(sp, stride, tp, 17, 16)
+				if sad < bestSad {
+					bestSad = sad
+					bestMode = mode
+				}
+				mode += 1
+			}
 		}
 	}
-	res
+	bestMode
+}
+
+fun SelectBestChromaMode(
+	uSrc: List[U8],
+	uRec: List[U8],
+	vSrc: List[U8],
+	vRec: List[U8],
+	stride: I64,
+	off: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+) -> I64 {
+	var bestMode = VP8_DC_PRED
+	var bestSad: I64 = 0x7FFFFFFF
+	fixed (uSrc, uRec, vSrc, vRec) {
+		// SAFETY: caller guarantees `off` points to a valid 8x8 block inside U/V src/rec planes,
+		// and `tmpU`/`tmpV` border/body slots used by Vp8PredictSquarePtr are written before read.
+		unsafe {
+			let urp = uRec.AsPtr() + off
+			let usp = uSrc.AsPtr() + off
+			let vrp = vRec.AsPtr() + off
+			let vsp = vSrc.AsPtr() + off
+			let tmpU: Array[U8, 81] = mem.Uninit[Array[U8, 81]]()
+			let tmpV: Array[U8, 81] = mem.Uninit[Array[U8, 81]]()
+			let tpu = tmpU.AsPtr() + 10
+			let tpv = tmpV.AsPtr() + 10
+			if hasAbove {
+				var c: I64 = 0
+				for c < 8 {
+					*(tpu - 9 + c) = *(urp - stride + c)
+					*(tpv - 9 + c) = *(vrp - stride + c)
+					c += 1
+				}
+			}
+			if hasLeft {
+				var r: I64 = 0
+				for r < 8 {
+					*(tpu + r * 9 - 1) = *(urp + r * stride - 1)
+					*(tpv + r * 9 - 1) = *(vrp + r * stride - 1)
+					r += 1
+				}
+			}
+			if hasAbove && hasLeft {
+				*(tpu - 10) = *(urp - stride - 1)
+				*(tpv - 10) = *(vrp - stride - 1)
+			}
+			var mode: I64 = 0
+			for mode < 4 {
+				Vp8PredictSquarePtr(tpu, 9, 8, mode, hasAbove, hasLeft)
+				Vp8PredictSquarePtr(tpv, 9, 8, mode, hasAbove, hasLeft)
+				let sad = BlockSadPtr(usp, stride, tpu, 9, 8) + BlockSadPtr(vsp, stride, tpv, 9, 8)
+				if sad < bestSad {
+					bestSad = sad
+					bestMode = mode
+				}
+				mode += 1
+			}
+		}
+	}
+	bestMode
 }
 
 fun EncodeLumaMb(
@@ -537,12 +612,17 @@ fun EncodeLumaMb(
 	y2AcQ: I64,
 	var tokEnc: Vp8BoolEncoder,
 ) {
-	var y2In: Array[I64, 16] = Array.Zero()
-	let y2Trans: Array[I64, 16] = Array.Zero()
-	var y2Q: Array[I64, 16] = Array.Zero()
-	var y2Dequant: Array[I64, 16] = Array.Zero()
-	let y2Inv: Array[I64, 16] = Array.Zero()
-	var acQ: Array[I64, 256] = Array.Zero()
+	// SAFETY: y2In/y2Trans/y2Q elements are all written before read.
+	var y2In: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	let y2Trans: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	var y2Q: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	// SAFETY: y2Dequant/y2Inv/acQ/block elements are all written before read.
+	var y2Dequant: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	let y2Inv: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	var acQ: Array[I64, 256] = unsafe { mem.Uninit[Array[I64, 256]]() }
+	// SAFETY: block is fully populated by Vp8Fdct4x4SubPtr before read.
+	let block: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	var deq: Array[I64, 16] = Array.Zero()
 	fixed (src, rec) {
 		// SAFETY: caller guarantees valid 16x16 macroblock at `off` inside `src`/`rec`.
 		unsafe {
@@ -553,7 +633,6 @@ fun EncodeLumaMb(
 			for bi < 16 {
 				let br = (bi >> 2) * 4
 				let bc = (bi & 3) * 4
-				let block: Array[I64, 16] = Array.Zero()
 				Vp8Fdct4x4SubPtr(sp + br * stride + bc, stride, rp + br * stride + bc, stride, block.AsPtr())
 				y2In[bi] = block[0]
 				var k: I64 = 1
@@ -584,8 +663,7 @@ fun EncodeLumaMb(
 			_ = y1DcQ
 			bi = 0
 			for bi < 16 {
-				var deq: Array[I64, 16] = Array.Zero()
-				deq[0] = y2Inv[bi]
+				let dcVal = y2Inv[bi]
 				var ck: I64 = 1
 				var hasNonZero = false
 				for ck < 16 {
@@ -601,9 +679,11 @@ fun EncodeLumaMb(
 				let bc = (bi & 3) * 4
 				let dp = rp + br * stride + bc
 				if hasNonZero {
+					deq[0] = dcVal
 					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
-				} else if deq[0] != 0 {
-					Vp8Idct4x4DcAddPtr(deq[0], dp, stride)
+					deq = Array.Zero()
+				} else if dcVal != 0 {
+					Vp8Idct4x4DcAddPtr(dcVal, dp, stride)
 				}
 				bi += 1
 			}
@@ -624,8 +704,10 @@ fun DecodeLumaMb(
 	y2AcQ: I64,
 	var tokDec: Vp8BoolDecoder,
 ) {
-	var y2Dequant: Array[I64, 16] = Array.Zero()
-	let y2Inv: Array[I64, 16] = Array.Zero()
+	// SAFETY: y2Dequant and y2Inv are fully written before read.
+	var y2Dequant: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	let y2Inv: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	var deq: Array[I64, 16] = Array.Zero()
 	fixed (rec) {
 		// SAFETY: caller guarantees valid 16x16 macroblock at `off` inside `rec`.
 		unsafe {
@@ -641,8 +723,7 @@ fun DecodeLumaMb(
 			Vp8Iwht4x4Ptr(y2Dequant.AsPtr(), y2Inv.AsPtr())
 			var bi: I64 = 0
 			for bi < 16 {
-				var deq: Array[I64, 16] = Array.Zero()
-				deq[0] = y2Inv[bi]
+				let dcVal = y2Inv[bi]
 				var hasNonZero = false
 				var ck: I64 = 1
 				for ck < 16 {
@@ -657,9 +738,11 @@ fun DecodeLumaMb(
 				let bc = (bi & 3) * 4
 				let dp = rp + br * stride + bc
 				if hasNonZero {
+					deq[0] = dcVal
 					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
-				} else if deq[0] != 0 {
-					Vp8Idct4x4DcAddPtr(deq[0], dp, stride)
+					deq = Array.Zero()
+				} else if dcVal != 0 {
+					Vp8Idct4x4DcAddPtr(dcVal, dp, stride)
 				}
 				bi += 1
 			}

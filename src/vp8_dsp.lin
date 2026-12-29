@@ -1,14 +1,18 @@
 //! `@NoGC` RFC 6386 Section 14 VP8 4x4 integer IDCT/FDCT, WHT/IWHT, and Section 12 Intra predictors.
 
+import core.mem
+
 // Exact RFC 6386 §14.4 fixed-point constants.
 const VP8_COSPI8SQRT2MINUS1: I64 = 20091
 const VP8_SINPI8SQRT2: I64 = 35468
 
+@Inline
 @NoGC
 fun Mul1(a: I64) -> I64 {
 	(a * VP8_COSPI8SQRT2MINUS1) >> 16
 }
 
+@Inline
 @NoGC
 fun Mul2(a: I64) -> I64 {
 	(a * VP8_SINPI8SQRT2) >> 16
@@ -18,36 +22,108 @@ fun Mul2(a: I64) -> I64 {
 @NoGC
 // SAFETY: caller guarantees `src` has >= 16 `I64` elems and `dst` covers 4x4 region at `dstStride`.
 unsafe fun Vp8Idct4x4AddPtr(src: *I64, dst: *U8, dstStride: I64) {
-	var tmp: Array[I64, 16] = Array.Zero()
+	// Fully register-resident 4x4 vertical+horizontal butterfly (eliminates stack tmp buffer).
+	// SAFETY: caller guarantees `src` has >= 16 `I64` elems and `dst` covers 4x4 at `dstStride`.
 	unsafe {
-		// Vertical 1D pass (columns 0..4)
-		var i: I64 = 0
-		for i < 4 {
-			let a1 = *(src + i) + *(src + i + 8)
-			let b1 = *(src + i) - *(src + i + 8)
-			let c1 = Mul2(*(src + i + 4)) - (*(src + i + 12) + Mul1(*(src + i + 12)))
-			let d1 = *(src + i + 4) + Mul1(*(src + i + 4)) + Mul2(*(src + i + 12))
-			tmp[i] = a1 + d1
-			tmp[i + 4] = b1 + c1
-			tmp[i + 8] = b1 - c1
-			tmp[i + 12] = a1 - d1
-			i += 1
-		}
-		// Horizontal 1D pass (rows 0..4) + rounded shift >> 3 + add to prediction + clamp [0..255].
-		var r: I64 = 0
-		for r < 4 {
-			let rowOff = r * 4
-			let a1 = tmp[rowOff] + tmp[rowOff + 2]
-			let b1 = tmp[rowOff] - tmp[rowOff + 2]
-			let c1 = Mul2(tmp[rowOff + 1]) - (tmp[rowOff + 3] + Mul1(tmp[rowOff + 3]))
-			let d1 = tmp[rowOff + 1] + Mul1(tmp[rowOff + 1]) + Mul2(tmp[rowOff + 3])
-			let dp = dst + r * dstStride
-			*dp = ClampByte(*dp as I64 + ((a1 + d1 + 4) >> 3))
-			*(dp + 1) = ClampByte(*(dp + 1) as I64 + ((b1 + c1 + 4) >> 3))
-			*(dp + 2) = ClampByte(*(dp + 2) as I64 + ((b1 - c1 + 4) >> 3))
-			*(dp + 3) = ClampByte(*(dp + 3) as I64 + ((a1 - d1 + 4) >> 3))
-			r += 1
-		}
+		// Column 0
+		var s0 = *(src + 0)
+		var s1 = *(src + 4)
+		var s2 = *(src + 8)
+		var s3 = *(src + 12)
+		var a1 = s0 + s2
+		var b1 = s0 - s2
+		var c1 = Mul2(s1) - (s3 + Mul1(s3))
+		var d1 = s1 + Mul1(s1) + Mul2(s3)
+		let t00 = a1 + d1
+		let t10 = b1 + c1
+		let t20 = b1 - c1
+		let t30 = a1 - d1
+
+		// Column 1
+		s0 = *(src + 1)
+		s1 = *(src + 5)
+		s2 = *(src + 9)
+		s3 = *(src + 13)
+		a1 = s0 + s2
+		b1 = s0 - s2
+		c1 = Mul2(s1) - (s3 + Mul1(s3))
+		d1 = s1 + Mul1(s1) + Mul2(s3)
+		let t01 = a1 + d1
+		let t11 = b1 + c1
+		let t21 = b1 - c1
+		let t31 = a1 - d1
+
+		// Column 2
+		s0 = *(src + 2)
+		s1 = *(src + 6)
+		s2 = *(src + 10)
+		s3 = *(src + 14)
+		a1 = s0 + s2
+		b1 = s0 - s2
+		c1 = Mul2(s1) - (s3 + Mul1(s3))
+		d1 = s1 + Mul1(s1) + Mul2(s3)
+		let t02 = a1 + d1
+		let t12 = b1 + c1
+		let t22 = b1 - c1
+		let t32 = a1 - d1
+
+		// Column 3
+		s0 = *(src + 3)
+		s1 = *(src + 7)
+		s2 = *(src + 11)
+		s3 = *(src + 15)
+		a1 = s0 + s2
+		b1 = s0 - s2
+		c1 = Mul2(s1) - (s3 + Mul1(s3))
+		d1 = s1 + Mul1(s1) + Mul2(s3)
+		let t03 = a1 + d1
+		let t13 = b1 + c1
+		let t23 = b1 - c1
+		let t33 = a1 - d1
+
+		// Row 0
+		a1 = t00 + t02
+		b1 = t00 - t02
+		c1 = Mul2(t01) - (t03 + Mul1(t03))
+		d1 = t01 + Mul1(t01) + Mul2(t03)
+		var dp = dst
+		*dp = ClampByte(*dp as I64 + ((a1 + d1 + 4) >> 3))
+		*(dp + 1) = ClampByte(*(dp + 1) as I64 + ((b1 + c1 + 4) >> 3))
+		*(dp + 2) = ClampByte(*(dp + 2) as I64 + ((b1 - c1 + 4) >> 3))
+		*(dp + 3) = ClampByte(*(dp + 3) as I64 + ((a1 - d1 + 4) >> 3))
+
+		// Row 1
+		a1 = t10 + t12
+		b1 = t10 - t12
+		c1 = Mul2(t11) - (t13 + Mul1(t13))
+		d1 = t11 + Mul1(t11) + Mul2(t13)
+		dp = dst + dstStride
+		*dp = ClampByte(*dp as I64 + ((a1 + d1 + 4) >> 3))
+		*(dp + 1) = ClampByte(*(dp + 1) as I64 + ((b1 + c1 + 4) >> 3))
+		*(dp + 2) = ClampByte(*(dp + 2) as I64 + ((b1 - c1 + 4) >> 3))
+		*(dp + 3) = ClampByte(*(dp + 3) as I64 + ((a1 - d1 + 4) >> 3))
+
+		// Row 2
+		a1 = t20 + t22
+		b1 = t20 - t22
+		c1 = Mul2(t21) - (t23 + Mul1(t23))
+		d1 = t21 + Mul1(t21) + Mul2(t23)
+		dp = dst + dstStride * 2
+		*dp = ClampByte(*dp as I64 + ((a1 + d1 + 4) >> 3))
+		*(dp + 1) = ClampByte(*(dp + 1) as I64 + ((b1 + c1 + 4) >> 3))
+		*(dp + 2) = ClampByte(*(dp + 2) as I64 + ((b1 - c1 + 4) >> 3))
+		*(dp + 3) = ClampByte(*(dp + 3) as I64 + ((a1 - d1 + 4) >> 3))
+
+		// Row 3
+		a1 = t30 + t32
+		b1 = t30 - t32
+		c1 = Mul2(t31) - (t33 + Mul1(t33))
+		d1 = t31 + Mul1(t31) + Mul2(t33)
+		dp = dst + dstStride * 3
+		*dp = ClampByte(*dp as I64 + ((a1 + d1 + 4) >> 3))
+		*(dp + 1) = ClampByte(*(dp + 1) as I64 + ((b1 + c1 + 4) >> 3))
+		*(dp + 2) = ClampByte(*(dp + 2) as I64 + ((b1 - c1 + 4) >> 3))
+		*(dp + 3) = ClampByte(*(dp + 3) as I64 + ((a1 - d1 + 4) >> 3))
 	}
 }
 
@@ -88,39 +164,108 @@ pub fun Vp8Idct4x4Add(coeffs: Slice[I64], var dst: List[U8], dstStride: I64) -> 
 @NoGC
 // SAFETY: caller guarantees `src` covers 4x4 region at `srcStride`, `pred` covers 4x4 at `predStride`, `out` has >= 16 `I64` elems.
 unsafe fun Vp8Fdct4x4SubPtr(src: *U8, srcStride: I64, pred: *U8, predStride: I64, out: *I64) {
-	var tmp: Array[I64, 16] = Array.Zero()
+	// Fully register-resident 4x4 horizontal+vertical butterfly (eliminates stack tmp buffer).
+	// SAFETY: caller guarantees `src`, `pred`, and `out` cover 4x4 regions and 16 `I64` outputs.
 	unsafe {
-		var r: I64 = 0
-		for r < 4 {
-			let sp = src + r * srcStride
-			let pp = pred + r * predStride
-			let x0 = (*sp as I64 - *pp as I64) * 8
-			let x1 = (*(sp + 1) as I64 - *(pp + 1) as I64) * 8
-			let x2 = (*(sp + 2) as I64 - *(pp + 2) as I64) * 8
-			let x3 = (*(sp + 3) as I64 - *(pp + 3) as I64) * 8
-			let a1 = x0 + x3
-			let b1 = x1 + x2
-			let c1 = x1 - x2
-			let d1 = x0 - x3
-			let rowOff = r * 4
-			tmp[rowOff] = a1 + b1
-			tmp[rowOff + 2] = a1 - b1
-			tmp[rowOff + 1] = (c1 * 2217 + d1 * 5352 + 14500) >> 12
-			tmp[rowOff + 3] = (d1 * 2217 - c1 * 5352 + 7500) >> 12
-			r += 1
-		}
-		var i: I64 = 0
-		for i < 4 {
-			let a1 = tmp[i] + tmp[i + 12]
-			let b1 = tmp[i + 4] + tmp[i + 8]
-			let c1 = tmp[i + 4] - tmp[i + 8]
-			let d1 = tmp[i] - tmp[i + 12]
-			*(out + i) = (a1 + b1 + 7) >> 4
-			*(out + i + 8) = (a1 - b1 + 7) >> 4
-			*(out + i + 4) = ((c1 * 2217 + d1 * 5352 + 12000) >> 16) + (if d1 != 0 { 1 } else { 0 })
-			*(out + i + 12) = (d1 * 2217 - c1 * 5352 + 51000) >> 16
-			i += 1
-		}
+		var sp = src
+		var pp = pred
+		var x0 = (*sp as I64 - *pp as I64) << 3
+		var x1 = (*(sp + 1) as I64 - *(pp + 1) as I64) << 3
+		var x2 = (*(sp + 2) as I64 - *(pp + 2) as I64) << 3
+		var x3 = (*(sp + 3) as I64 - *(pp + 3) as I64) << 3
+		var a1 = x0 + x3
+		var b1 = x1 + x2
+		var c1 = x1 - x2
+		var d1 = x0 - x3
+		let t00 = a1 + b1
+		let t02 = a1 - b1
+		let t01 = (c1 * 2217 + d1 * 5352 + 14500) >> 12
+		let t03 = (d1 * 2217 - c1 * 5352 + 7500) >> 12
+
+		sp = src + srcStride
+		pp = pred + predStride
+		x0 = (*sp as I64 - *pp as I64) << 3
+		x1 = (*(sp + 1) as I64 - *(pp + 1) as I64) << 3
+		x2 = (*(sp + 2) as I64 - *(pp + 2) as I64) << 3
+		x3 = (*(sp + 3) as I64 - *(pp + 3) as I64) << 3
+		a1 = x0 + x3
+		b1 = x1 + x2
+		c1 = x1 - x2
+		d1 = x0 - x3
+		let t10 = a1 + b1
+		let t12 = a1 - b1
+		let t11 = (c1 * 2217 + d1 * 5352 + 14500) >> 12
+		let t13 = (d1 * 2217 - c1 * 5352 + 7500) >> 12
+
+		sp = src + srcStride * 2
+		pp = pred + predStride * 2
+		x0 = (*sp as I64 - *pp as I64) << 3
+		x1 = (*(sp + 1) as I64 - *(pp + 1) as I64) << 3
+		x2 = (*(sp + 2) as I64 - *(pp + 2) as I64) << 3
+		x3 = (*(sp + 3) as I64 - *(pp + 3) as I64) << 3
+		a1 = x0 + x3
+		b1 = x1 + x2
+		c1 = x1 - x2
+		d1 = x0 - x3
+		let t20 = a1 + b1
+		let t22 = a1 - b1
+		let t21 = (c1 * 2217 + d1 * 5352 + 14500) >> 12
+		let t23 = (d1 * 2217 - c1 * 5352 + 7500) >> 12
+
+		sp = src + srcStride * 3
+		pp = pred + predStride * 3
+		x0 = (*sp as I64 - *pp as I64) << 3
+		x1 = (*(sp + 1) as I64 - *(pp + 1) as I64) << 3
+		x2 = (*(sp + 2) as I64 - *(pp + 2) as I64) << 3
+		x3 = (*(sp + 3) as I64 - *(pp + 3) as I64) << 3
+		a1 = x0 + x3
+		b1 = x1 + x2
+		c1 = x1 - x2
+		d1 = x0 - x3
+		let t30 = a1 + b1
+		let t32 = a1 - b1
+		let t31 = (c1 * 2217 + d1 * 5352 + 14500) >> 12
+		let t33 = (d1 * 2217 - c1 * 5352 + 7500) >> 12
+
+		// Col 0
+		a1 = t00 + t30
+		b1 = t10 + t20
+		c1 = t10 - t20
+		d1 = t00 - t30
+		*(out + 0) = (a1 + b1 + 7) >> 4
+		*(out + 8) = (a1 - b1 + 7) >> 4
+		*(out + 4) = ((c1 * 2217 + d1 * 5352 + 12000) >> 16) + (if d1 != 0 { 1 } else { 0 })
+		*(out + 12) = (d1 * 2217 - c1 * 5352 + 51000) >> 16
+
+		// Col 1
+		a1 = t01 + t31
+		b1 = t11 + t21
+		c1 = t11 - t21
+		d1 = t01 - t31
+		*(out + 1) = (a1 + b1 + 7) >> 4
+		*(out + 9) = (a1 - b1 + 7) >> 4
+		*(out + 5) = ((c1 * 2217 + d1 * 5352 + 12000) >> 16) + (if d1 != 0 { 1 } else { 0 })
+		*(out + 13) = (d1 * 2217 - c1 * 5352 + 51000) >> 16
+
+		// Col 2
+		a1 = t02 + t32
+		b1 = t12 + t22
+		c1 = t12 - t22
+		d1 = t02 - t32
+		*(out + 2) = (a1 + b1 + 7) >> 4
+		*(out + 10) = (a1 - b1 + 7) >> 4
+		*(out + 6) = ((c1 * 2217 + d1 * 5352 + 12000) >> 16) + (if d1 != 0 { 1 } else { 0 })
+		*(out + 14) = (d1 * 2217 - c1 * 5352 + 51000) >> 16
+
+		// Col 3
+		a1 = t03 + t33
+		b1 = t13 + t23
+		c1 = t13 - t23
+		d1 = t03 - t33
+		*(out + 3) = (a1 + b1 + 7) >> 4
+		*(out + 11) = (a1 - b1 + 7) >> 4
+		*(out + 7) = ((c1 * 2217 + d1 * 5352 + 12000) >> 16) + (if d1 != 0 { 1 } else { 0 })
+		*(out + 15) = (d1 * 2217 - c1 * 5352 + 51000) >> 16
 	}
 }
 
@@ -128,7 +273,9 @@ unsafe fun Vp8Fdct4x4SubPtr(src: *U8, srcStride: I64, pred: *U8, predStride: I64
 @NoGC
 // SAFETY: caller guarantees `src` and `dst` each hold >= 16 `I64` elements.
 unsafe fun Vp8Iwht4x4Ptr(src: *I64, dst: *I64) {
-	var tmp: Array[I64, 16] = Array.Zero()
+	// SAFETY: all 16 elements of `tmp` are written in the vertical pass before read.
+	var tmp: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	// SAFETY: caller guarantees `src` and `dst` each hold >= 16 `I64` elements.
 	unsafe {
 		var i: I64 = 0
 		for i < 4 {
@@ -166,7 +313,9 @@ unsafe fun Vp8Iwht4x4Ptr(src: *I64, dst: *I64) {
 @NoGC
 // SAFETY: caller guarantees `src` and `dst` each hold >= 16 `I64` elements.
 unsafe fun Vp8Fwht4x4Ptr(src: *I64, dst: *I64) {
-	var tmp: Array[I64, 16] = Array.Zero()
+	// SAFETY: all 16 elements of `tmp` are written in the horizontal pass before read.
+	var tmp: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	// SAFETY: caller guarantees `src` and `dst` each hold >= 16 `I64` elements.
 	unsafe {
 		var r: I64 = 0
 		for r < 4 {
@@ -300,11 +449,13 @@ unsafe fun Vp8PredictSquarePtr(dst: *U8, stride: I64, size: I64, mode: I64, hasA
 
 // --- RFC 6386 §12.3 All 10 4x4 Luma Intra Sub-block Predictors ---
 
+@Inline
 @NoGC
 fun Avg2(a: I64, b: I64) -> U8 {
 	((a + b + 1) >> 1) as U8
 }
 
+@Inline
 @NoGC
 fun Avg3(a: I64, b: I64, c: I64) -> U8 {
 	((a + 2 * b + c + 2) >> 2) as U8

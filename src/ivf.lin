@@ -72,9 +72,15 @@ pub fun DecodeIvf(data: Slice[U8], limits: VideoLimits) -> IvfFile ! VideoError 
 		return .Err(VideoError.New(.LimitExceeded, "IVF input exceeds limits.maxTotalBytes"))
 	}
 	let hdr = try ParseIvfHeader(data, limits)
-	let frames: List[IvfFrame] = []
-	var pos = IVF_HEADER_SIZE
 	let totalLen = data.Len()
+	let maxPossibleFrames = (totalLen - IVF_HEADER_SIZE) / IVF_FRAME_HEADER_SIZE
+	let estFrames = if hdr.frameCount as I64 < maxPossibleFrames {
+		hdr.frameCount as I64
+	} else {
+		maxPossibleFrames
+	}
+	let frames: List[IvfFrame] = List[IvfFrame].WithCapacity(if estFrames > 0 { estFrames } else { 0 })
+	var pos = IVF_HEADER_SIZE
 	for pos < totalLen {
 		if totalLen - pos < IVF_FRAME_HEADER_SIZE {
 			return .Err(VideoError.New(.Truncated, "truncated IVF frame header"))
@@ -126,26 +132,64 @@ pub fun EncodeIvf(header: IvfHeader, frames: List[IvfFrame], limits: VideoLimits
 		totalBytes += IVF_FRAME_HEADER_SIZE + sz
 		i += 1
 	}
-	var out = List[U8].WithCapacity(totalBytes)
-	out.Push(b'D')
-	out.Push(b'K')
-	out.Push(b'I')
-	out.Push(b'F')
-	AppendLeU16(var out, 0)
-	AppendLeU16(var out, IVF_HEADER_SIZE)
-	AppendLeU32(var out, header.fourcc.ToU32())
-	AppendLeU16(var out, header.width)
-	AppendLeU16(var out, header.height)
-	AppendLeU32(var out, header.timebaseDen)
-	AppendLeU32(var out, header.timebaseNum)
-	AppendLeU32(var out, frames.Len() as U32)
-	AppendLeU32(var out, 0u32)
+	let out = List[U8].WithCapacity(totalBytes)
+	let fcc = header.fourcc.ToU32()
+	let fc = frames.Len() as U32
+	let hdrBuf: Array[U8, 32] = [
+		b'D',
+		b'K',
+		b'I',
+		b'F',
+		0u8,
+		0u8,
+		(IVF_HEADER_SIZE & 0xFF) as U8,
+		((IVF_HEADER_SIZE >> 8) & 0xFF) as U8,
+		(fcc & 0xFFu32) as U8,
+		((fcc >> 8u32) & 0xFFu32) as U8,
+		((fcc >> 16u32) & 0xFFu32) as U8,
+		((fcc >> 24u32) & 0xFFu32) as U8,
+		(header.width & 0xFF) as U8,
+		((header.width >> 8) & 0xFF) as U8,
+		(header.height & 0xFF) as U8,
+		((header.height >> 8) & 0xFF) as U8,
+		(header.timebaseDen & 0xFFu32) as U8,
+		((header.timebaseDen >> 8u32) & 0xFFu32) as U8,
+		((header.timebaseDen >> 16u32) & 0xFFu32) as U8,
+		((header.timebaseDen >> 24u32) & 0xFFu32) as U8,
+		(header.timebaseNum & 0xFFu32) as U8,
+		((header.timebaseNum >> 8u32) & 0xFFu32) as U8,
+		((header.timebaseNum >> 16u32) & 0xFFu32) as U8,
+		((header.timebaseNum >> 24u32) & 0xFFu32) as U8,
+		(fc & 0xFFu32) as U8,
+		((fc >> 8u32) & 0xFFu32) as U8,
+		((fc >> 16u32) & 0xFFu32) as U8,
+		((fc >> 24u32) & 0xFFu32) as U8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+	]
+	out.AppendSlice(hdrBuf.AsSlice())
 
+	var fhBuf: Array[U8, 12] = Array.Zero()
 	i = 0
 	for i < frames.Len() {
 		let fr = frames[i]
-		AppendLeU32(var out, fr.data.Len() as U32)
-		AppendLeU64(var out, fr.pts)
+		let flen = fr.data.Len() as U32
+		let pts = fr.pts
+		fhBuf[0] = (flen & 0xFFu32) as U8
+		fhBuf[1] = ((flen >> 8u32) & 0xFFu32) as U8
+		fhBuf[2] = ((flen >> 16u32) & 0xFFu32) as U8
+		fhBuf[3] = ((flen >> 24u32) & 0xFFu32) as U8
+		fhBuf[4] = (pts & 0xFFu64) as U8
+		fhBuf[5] = ((pts >> 8u64) & 0xFFu64) as U8
+		fhBuf[6] = ((pts >> 16u64) & 0xFFu64) as U8
+		fhBuf[7] = ((pts >> 24u64) & 0xFFu64) as U8
+		fhBuf[8] = ((pts >> 32u64) & 0xFFu64) as U8
+		fhBuf[9] = ((pts >> 40u64) & 0xFFu64) as U8
+		fhBuf[10] = ((pts >> 48u64) & 0xFFu64) as U8
+		fhBuf[11] = ((pts >> 56u64) & 0xFFu64) as U8
+		out.AppendSlice(fhBuf.AsSlice())
 		if fr.data.Len() > 0 {
 			out.AppendSlice(fr.data.AsSlice())
 		}

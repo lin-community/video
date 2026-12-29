@@ -1,15 +1,18 @@
 //! `@NoGC` RFC 6386 Section 15 VP8 Normal and Simple deblocking loop filters.
 
+@Inline
 @NoGC
 fun AbsDiff(a: I64, b: I64) -> I64 {
 	if a > b { a - b } else { b - a }
 }
 
+@Inline
 @NoGC
 fun ClampSignedByte(v: I64) -> I64 {
 	ClampI64(v, -128, 127)
 }
 
+@Inline
 @NoGC
 fun Vp8FilterCommon(q1: I64, p1: I64, q0: I64, p0: I64, useOuterTaps: Bool) -> I64 {
 	var a = ClampSignedByte(3 * (q0 - p0))

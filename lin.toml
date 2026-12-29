@@ -1,7 +1,7 @@
 [package]
 name = "video"
 version = "0.1.0"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin zero-dependency video codec core: IVF/Y4M/MJPEG, BT.601/709 YUV420p<->RGBA, RFC 6386 VP8 I/P-frame codec with ME/MC, and H.264 Annex-B NAL/SPS/PPS/Slice parser."
 description_zh = "纯 Lin 零依赖视频编解码核心：IVF/Y4M/MJPEG、BT.601/709 YUV420p↔RGBA、RFC 6386 VP8 I/P 帧运动补偿编解码，以及 H.264 Annex-B NAL/SPS/PPS/Slice 解析与封包器。"

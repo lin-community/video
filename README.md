@@ -1,6 +1,19 @@
 # video
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency video codec core (`lin-community/video`). Portable across native, `x86_64-linux`, and `wasm32-wasi` with zero FFI.
+
+## Requirements
+
+- Lin `>= 0.22.0`
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/video" = "0.1.0"
+```
 
 ## Implemented Features
 

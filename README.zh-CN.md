@@ -1,6 +1,19 @@
 # video
 
+[English](README.md) | 简体中文
+
 纯 Lin、零依赖的视频编解码核心库（`lin-community/video`）。可跨 Native、`x86_64-linux` 与 `wasm32-wasi` 编译运行，零 FFI。
+
+## 环境要求
+
+- Lin `>= 0.22.0`
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/video" = "0.1.0"
+```
 
 ## 已实现功能
 

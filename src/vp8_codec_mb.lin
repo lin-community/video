@@ -1,0 +1,400 @@
+//! RFC 6386 VP8 keyframe macroblock mode selection, encoding, and decoding helpers.
+
+import core.mem
+
+fun CopyPlaneReplicate(dst: List[U8], dw: I64, dh: I64, src: List[U8], sw: I64, sh: I64) {
+	fixed (dst, src) {
+		// SAFETY: caller guarantees `dst` holds `dw*dh` and `src` holds `sw*sh` with `dw >= sw`, `dh >= sh`.
+		unsafe {
+			let dp = dst.AsPtr()
+			let sp = src.AsPtr()
+			var r: I64 = 0
+			for r < dh {
+				let sr = if r < sh { r } else { sh - 1 }
+				let sRow = sp + sr * sw
+				let dRow = dp + r * dw
+				var c: I64 = 0
+				for c < dw {
+					let sc = if c < sw { c } else { sw - 1 }
+					*(dRow + c) = *(sRow + sc)
+					c += 1
+				}
+				r += 1
+			}
+		}
+	}
+}
+
+fun CopyPlaneCrop(dst: List[U8], dw: I64, dh: I64, src: List[U8], sw: I64, _sh: I64) {
+	fixed (dst, src) {
+		// SAFETY: caller guarantees `dst` holds `dw*dh` and `src` holds `sw*sh` with `dw <= sw`, `dh <= sh`.
+		unsafe {
+			let dp = dst.AsPtr()
+			let sp = src.AsPtr()
+			var r: I64 = 0
+			for r < dh {
+				let sRow = sp + r * sw
+				let dRow = dp + r * dw
+				var c: I64 = 0
+				for c < dw {
+					*(dRow + c) = *(sRow + c)
+					c += 1
+				}
+				r += 1
+			}
+		}
+	}
+}
+
+fun SelectBestLumaMode(src: List[U8], rec: List[U8], stride: I64, off: I64, hasAbove: Bool, hasLeft: Bool) -> I64 {
+	var bestMode = VP8_DC_PRED
+	var bestSad: I64 = 0x7FFFFFFF
+	fixed (src, rec) {
+		// SAFETY: caller guarantees `off` points to a valid 16x16 block inside `src` and `rec`,
+		// and `tmp` border/body slots used by Vp8PredictSquarePtr are initialized before read.
+		unsafe {
+			let rp = rec.AsPtr() + off
+			let sp = src.AsPtr() + off
+			let tmp: Array[U8, 289] = mem.Uninit[Array[U8, 289]]()
+			let tp = tmp.AsPtr() + 18
+			if hasAbove {
+				var c: I64 = 0
+				for c < 16 {
+					*(tp - 17 + c) = *(rp - stride + c)
+					c += 1
+				}
+			}
+			if hasLeft {
+				var r: I64 = 0
+				for r < 16 {
+					*(tp + r * 17 - 1) = *(rp + r * stride - 1)
+					r += 1
+				}
+			}
+			if hasAbove && hasLeft {
+				*(tp - 18) = *(rp - stride - 1)
+			}
+			var mode: I64 = 0
+			for mode < 4 {
+				Vp8PredictSquarePtr(tp, 17, 16, mode, hasAbove, hasLeft)
+				let sad = BlockSadPtr(sp, stride, tp, 17, 16)
+				if sad < bestSad {
+					bestSad = sad
+					bestMode = mode
+				}
+				mode += 1
+			}
+		}
+	}
+	bestMode
+}
+
+fun SelectBestChromaMode(
+	uSrc: List[U8],
+	uRec: List[U8],
+	vSrc: List[U8],
+	vRec: List[U8],
+	stride: I64,
+	off: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+) -> I64 {
+	var bestMode = VP8_DC_PRED
+	var bestSad: I64 = 0x7FFFFFFF
+	fixed (uSrc, uRec, vSrc, vRec) {
+		// SAFETY: caller guarantees `off` points to a valid 8x8 block inside U/V src/rec planes,
+		// and `tmpU`/`tmpV` border/body slots used by Vp8PredictSquarePtr are written before read.
+		unsafe {
+			let urp = uRec.AsPtr() + off
+			let usp = uSrc.AsPtr() + off
+			let vrp = vRec.AsPtr() + off
+			let vsp = vSrc.AsPtr() + off
+			let tmpU: Array[U8, 81] = mem.Uninit[Array[U8, 81]]()
+			let tmpV: Array[U8, 81] = mem.Uninit[Array[U8, 81]]()
+			let tpu = tmpU.AsPtr() + 10
+			let tpv = tmpV.AsPtr() + 10
+			if hasAbove {
+				var c: I64 = 0
+				for c < 8 {
+					*(tpu - 9 + c) = *(urp - stride + c)
+					*(tpv - 9 + c) = *(vrp - stride + c)
+					c += 1
+				}
+			}
+			if hasLeft {
+				var r: I64 = 0
+				for r < 8 {
+					*(tpu + r * 9 - 1) = *(urp + r * stride - 1)
+					*(tpv + r * 9 - 1) = *(vrp + r * stride - 1)
+					r += 1
+				}
+			}
+			if hasAbove && hasLeft {
+				*(tpu - 10) = *(urp - stride - 1)
+				*(tpv - 10) = *(vrp - stride - 1)
+			}
+			var mode: I64 = 0
+			for mode < 4 {
+				Vp8PredictSquarePtr(tpu, 9, 8, mode, hasAbove, hasLeft)
+				Vp8PredictSquarePtr(tpv, 9, 8, mode, hasAbove, hasLeft)
+				let sad = BlockSadPtr(usp, stride, tpu, 9, 8) + BlockSadPtr(vsp, stride, tpv, 9, 8)
+				if sad < bestSad {
+					bestSad = sad
+					bestMode = mode
+				}
+				mode += 1
+			}
+		}
+	}
+	bestMode
+}
+
+fun EncodeLumaMb(
+	src: List[U8],
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+	y1DcQ: I64,
+	y1AcQ: I64,
+	y2DcQ: I64,
+	y2AcQ: I64,
+	var tokEnc: Vp8BoolEncoder,
+) {
+	// SAFETY: y2In/y2Trans/y2Q elements are all written before read.
+	var y2In: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	let y2Trans: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	var y2Q: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	// SAFETY: y2Dequant/y2Inv/acQ/block elements are all written before read.
+	var y2Dequant: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	let y2Inv: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	var acQ: Array[I64, 256] = unsafe { mem.Uninit[Array[I64, 256]]() }
+	// SAFETY: block is fully populated by Vp8Fdct4x4SubPtr before read.
+	let block: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	var deq: Array[I64, 16] = Array.Zero()
+	fixed (src, rec) {
+		// SAFETY: caller guarantees valid 16x16 macroblock at `off` inside `src`/`rec`.
+		unsafe {
+			let sp = src.AsPtr() + off
+			let rp = rec.AsPtr() + off
+			Vp8PredictSquarePtr(rp, stride, 16, mode, hasAbove, hasLeft)
+			var bi: I64 = 0
+			for bi < 16 {
+				let br = (bi >> 2) * 4
+				let bc = (bi & 3) * 4
+				Vp8Fdct4x4SubPtr(sp + br * stride + bc, stride, rp + br * stride + bc, stride, block.AsPtr())
+				y2In[bi] = block[0]
+				var k: I64 = 1
+				for k < 16 {
+					let z = VP8_ZIGZAG[k]
+					acQ[bi * 16 + k] = QuantizeDiv(block[z], y1AcQ)
+					k += 1
+				}
+				bi += 1
+			}
+			Vp8Fwht4x4Ptr(y2In.AsPtr(), y2Trans.AsPtr())
+			var k: I64 = 0
+			for k < 16 {
+				let z = VP8_ZIGZAG[k]
+				let qv = if k == 0 { y2DcQ } else { y2AcQ }
+				y2Q[k] = QuantizeDiv(y2Trans[z], qv)
+				y2Dequant[z] = y2Q[k] * qv
+				k += 1
+			}
+			Vp8Iwht4x4Ptr(y2Dequant.AsPtr(), y2Inv.AsPtr())
+			// Emit Y2 block (16 coeffs)
+			k = 0
+			for k < 16 {
+				WriteSignedCoeff(var tokEnc, y2Q[k], if k == 0 { 160 } else { 96 })
+				k += 1
+			}
+			// Emit and reconstruct 16 Y1 4x4 blocks
+			_ = y1DcQ
+			bi = 0
+			for bi < 16 {
+				let dcVal = y2Inv[bi]
+				var ck: I64 = 1
+				var hasNonZero = false
+				for ck < 16 {
+					let q = acQ[bi * 16 + ck]
+					WriteSignedCoeff(var tokEnc, q, 64)
+					if q != 0 {
+						deq[VP8_ZIGZAG[ck]] = q * y1AcQ
+						hasNonZero = true
+					}
+					ck += 1
+				}
+				let br = (bi >> 2) * 4
+				let bc = (bi & 3) * 4
+				let dp = rp + br * stride + bc
+				if hasNonZero {
+					deq[0] = dcVal
+					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
+					deq = Array.Zero()
+				} else if dcVal != 0 {
+					Vp8Idct4x4DcAddPtr(dcVal, dp, stride)
+				}
+				bi += 1
+			}
+		}
+	}
+}
+
+fun DecodeLumaMb(
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+	_y1DcQ: I64,
+	y1AcQ: I64,
+	y2DcQ: I64,
+	y2AcQ: I64,
+	var tokDec: Vp8BoolDecoder,
+) {
+	// SAFETY: y2Dequant and y2Inv are fully written before read.
+	var y2Dequant: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	let y2Inv: Array[I64, 16] = unsafe { mem.Uninit[Array[I64, 16]]() }
+	var deq: Array[I64, 16] = Array.Zero()
+	fixed (rec) {
+		// SAFETY: caller guarantees valid 16x16 macroblock at `off` inside `rec`.
+		unsafe {
+			let rp = rec.AsPtr() + off
+			Vp8PredictSquarePtr(rp, stride, 16, mode, hasAbove, hasLeft)
+			var k: I64 = 0
+			for k < 16 {
+				let z = VP8_ZIGZAG[k]
+				let qv = if k == 0 { y2DcQ } else { y2AcQ }
+				y2Dequant[z] = ReadSignedCoeff(var tokDec, if k == 0 { 160 } else { 96 }) * qv
+				k += 1
+			}
+			Vp8Iwht4x4Ptr(y2Dequant.AsPtr(), y2Inv.AsPtr())
+			var bi: I64 = 0
+			for bi < 16 {
+				let dcVal = y2Inv[bi]
+				var hasNonZero = false
+				var ck: I64 = 1
+				for ck < 16 {
+					let q = ReadSignedCoeff(var tokDec, 64)
+					if q != 0 {
+						deq[VP8_ZIGZAG[ck]] = q * y1AcQ
+						hasNonZero = true
+					}
+					ck += 1
+				}
+				let br = (bi >> 2) * 4
+				let bc = (bi & 3) * 4
+				let dp = rp + br * stride + bc
+				if hasNonZero {
+					deq[0] = dcVal
+					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
+					deq = Array.Zero()
+				} else if dcVal != 0 {
+					Vp8Idct4x4DcAddPtr(dcVal, dp, stride)
+				}
+				bi += 1
+			}
+		}
+	}
+}
+
+fun EncodeChromaMb(
+	src: List[U8],
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+	uvDcQ: I64,
+	uvAcQ: I64,
+	var tokEnc: Vp8BoolEncoder,
+) {
+	fixed (src, rec) {
+		// SAFETY: caller guarantees valid 8x8 chroma block at `off` inside `src`/`rec`.
+		unsafe {
+			let sp = src.AsPtr() + off
+			let rp = rec.AsPtr() + off
+			Vp8PredictSquarePtr(rp, stride, 8, mode, hasAbove, hasLeft)
+			var bi: I64 = 0
+			for bi < 4 {
+				let br = (bi >> 1) * 4
+				let bc = (bi & 1) * 4
+				let block: Array[I64, 16] = Array.Zero()
+				var deq: Array[I64, 16] = Array.Zero()
+				Vp8Fdct4x4SubPtr(sp + br * stride + bc, stride, rp + br * stride + bc, stride, block.AsPtr())
+				var hasNonZero = false
+				var ck: I64 = 0
+				for ck < 16 {
+					let z = VP8_ZIGZAG[ck]
+					let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+					let q = QuantizeDiv(block[z], qv)
+					WriteSignedCoeff(var tokEnc, q, if ck == 0 { 140 } else { 64 })
+					if q != 0 {
+						deq[z] = q * qv
+						if ck > 0 {
+							hasNonZero = true
+						}
+					}
+					ck += 1
+				}
+				let dp = rp + br * stride + bc
+				if hasNonZero {
+					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
+				} else if deq[0] != 0 {
+					Vp8Idct4x4DcAddPtr(deq[0], dp, stride)
+				}
+				bi += 1
+			}
+		}
+	}
+}
+
+fun DecodeChromaMb(
+	rec: List[U8],
+	stride: I64,
+	off: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+	uvDcQ: I64,
+	uvAcQ: I64,
+	var tokDec: Vp8BoolDecoder,
+) {
+	fixed (rec) {
+		// SAFETY: caller guarantees valid 8x8 chroma block at `off` inside `rec`.
+		unsafe {
+			let rp = rec.AsPtr() + off
+			Vp8PredictSquarePtr(rp, stride, 8, mode, hasAbove, hasLeft)
+			var bi: I64 = 0
+			for bi < 4 {
+				var deq: Array[I64, 16] = Array.Zero()
+				var hasNonZero = false
+				var ck: I64 = 0
+				for ck < 16 {
+					let q = ReadSignedCoeff(var tokDec, if ck == 0 { 140 } else { 64 })
+					if q != 0 {
+						let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+						deq[VP8_ZIGZAG[ck]] = q * qv
+						if ck > 0 {
+							hasNonZero = true
+						}
+					}
+					ck += 1
+				}
+				let br = (bi >> 1) * 4
+				let bc = (bi & 1) * 4
+				let dp = rp + br * stride + bc
+				if hasNonZero {
+					Vp8Idct4x4AddPtr(deq.AsPtr(), dp, stride)
+				} else if deq[0] != 0 {
+					Vp8Idct4x4DcAddPtr(deq[0], dp, stride)
+				}
+				bi += 1
+			}
+		}
+	}
+}

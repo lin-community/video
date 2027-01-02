@@ -1,0 +1,380 @@
+//! Pure-Lin VP8 inter-frame plane, motion estimation/compensation, and intra prediction helpers.
+
+// --- 100% Safe Pure-Lin Plane, Motion Estimation/Compensation & Transform Helpers ---
+
+fun SafeAllocFilledU8(count: I64, fill: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(if count > 0 { count } else { 0 })
+	var i: I64 = 0
+	for i < count {
+		out.Push(fill)
+		i += 1
+	}
+	out
+}
+
+fun SafeCopyListU8(var dst: List[U8], src: List[U8]) {
+	var i: I64 = 0
+	let n = src.Len()
+	for i < n {
+		dst[i] = src[i]
+		i += 1
+	}
+}
+
+fun SafeCopyPlaneReplicate(var dst: List[U8], dw: I64, dh: I64, src: List[U8], sw: I64, sh: I64) {
+	var r: I64 = 0
+	for r < dh {
+		let sr = if r < sh { r } else { sh - 1 }
+		let sRow = sr * sw
+		let dRow = r * dw
+		var c: I64 = 0
+		for c < dw {
+			let sc = if c < sw { c } else { sw - 1 }
+			dst[dRow + c] = src[sRow + sc]
+			c += 1
+		}
+		r += 1
+	}
+}
+
+fun SafeCopyPlaneCrop(var dst: List[U8], dw: I64, dh: I64, src: List[U8], sw: I64) {
+	var r: I64 = 0
+	for r < dh {
+		let sRow = r * sw
+		let dRow = r * dw
+		var c: I64 = 0
+		for c < dw {
+			dst[dRow + c] = src[sRow + c]
+			c += 1
+		}
+		r += 1
+	}
+}
+
+fun CalcMcSad16x16(src: List[U8], refPlane: List[U8], pw: I64, ph: I64, bx: I64, by: I64, mvX: I64, mvY: I64) -> I64 {
+	var sad: I64 = 0
+	let rx0 = bx + mvX
+	let ry0 = by + mvY
+	if rx0 >= 0 && ry0 >= 0 && rx0 + 16 <= pw && ry0 + 16 <= ph {
+		var r: I64 = 0
+		for r < 16 {
+			let sOff = (by + r) * pw + bx
+			let rOff = (ry0 + r) * pw + rx0
+			var c: I64 = 0
+			for c < 16 {
+				sad += AbsDiff(src[sOff + c] as I64, refPlane[rOff + c] as I64)
+				c += 1
+			}
+			r += 1
+		}
+		return sad
+	}
+	var r: I64 = 0
+	for r < 16 {
+		let sy = by + r
+		let ry = ClampI64(ry0 + r, 0, ph - 1)
+		let sRow = sy * pw + bx
+		let rRow = ry * pw
+		var c: I64 = 0
+		for c < 16 {
+			let rx = ClampI64(rx0 + c, 0, pw - 1)
+			sad += AbsDiff(src[sRow + c] as I64, refPlane[rRow + rx] as I64)
+			c += 1
+		}
+		r += 1
+	}
+	sad
+}
+
+fun EstimateMbMotion(
+	src: List[U8],
+	refPlane: List[U8],
+	pw: I64,
+	ph: I64,
+	bx: I64,
+	by: I64,
+	predMvX: I64,
+	predMvY: I64,
+	searchRange: I64,
+) -> struct(I64, I64, I64) {
+	var bestX: I64 = 0
+	var bestY: I64 = 0
+	var bestSad = CalcMcSad16x16(src, refPlane, pw, ph, bx, by, 0, 0)
+	if bestSad == 0 || searchRange <= 0 {
+		return .(bestX, bestY, bestSad)
+	}
+	// Try predicted MV from left neighbor first (fast lock for smooth panning).
+	if predMvX != 0 || predMvY != 0 {
+		let px = ClampI64(predMvX, -searchRange, searchRange)
+		let py = ClampI64(predMvY, -searchRange, searchRange)
+		let pSad = CalcMcSad16x16(src, refPlane, pw, ph, bx, by, px, py)
+		if pSad < bestSad {
+			bestSad = pSad
+			bestX = px
+			bestY = py
+			if bestSad == 0 {
+				return .(bestX, bestY, bestSad)
+			}
+		}
+	}
+	// Coarse step-2 search over [-searchRange, +searchRange].
+	var dy = -searchRange
+	for dy <= searchRange {
+		var dx = -searchRange
+		for dx <= searchRange {
+			let sad = CalcMcSad16x16(src, refPlane, pw, ph, bx, by, dx, dy)
+			if sad < bestSad {
+				bestSad = sad
+				bestX = dx
+				bestY = dy
+				if bestSad == 0 {
+					return .(bestX, bestY, bestSad)
+				}
+			}
+			dx += 2
+		}
+		dy += 2
+	}
+	// 3x3 single-pixel refinement around best coarse candidate.
+	let cx = bestX
+	let cy = bestY
+	dy = -1
+	for dy <= 1 {
+		var dx: I64 = -1
+		for dx <= 1 {
+			let nx = ClampI64(cx + dx, -searchRange, searchRange)
+			let ny = ClampI64(cy + dy, -searchRange, searchRange)
+			if nx != bestX || ny != bestY {
+				let sad = CalcMcSad16x16(src, refPlane, pw, ph, bx, by, nx, ny)
+				if sad < bestSad {
+					bestSad = sad
+					bestX = nx
+					bestY = ny
+				}
+			}
+			dx += 1
+		}
+		dy += 1
+	}
+	.(bestX, bestY, bestSad)
+}
+
+fun CopyMcBlock16x16(var dst: List[U8], refPlane: List[U8], pw: I64, ph: I64, bx: I64, by: I64, mvX: I64, mvY: I64) {
+	var r: I64 = 0
+	for r < 16 {
+		let dRow = (by + r) * pw + bx
+		let ry = ClampI64(by + r + mvY, 0, ph - 1)
+		let rRow = ry * pw
+		var c: I64 = 0
+		for c < 16 {
+			let rx = ClampI64(bx + c + mvX, 0, pw - 1)
+			dst[dRow + c] = refPlane[rRow + rx]
+			c += 1
+		}
+		r += 1
+	}
+}
+
+fun CopyMcBlock8x8(var dst: List[U8], refPlane: List[U8], pcw: I64, pch: I64, bx: I64, by: I64, mvX: I64, mvY: I64) {
+	var r: I64 = 0
+	for r < 8 {
+		let dRow = (by + r) * pcw + bx
+		let ry = ClampI64(by + r + mvY, 0, pch - 1)
+		let rRow = ry * pcw
+		var c: I64 = 0
+		for c < 8 {
+			let rx = ClampI64(bx + c + mvX, 0, pcw - 1)
+			dst[dRow + c] = refPlane[rRow + rx]
+			c += 1
+		}
+		r += 1
+	}
+}
+
+fun SafePredictSquare(
+	var plane: List[U8],
+	stride: I64,
+	bx: I64,
+	by: I64,
+	size: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+) {
+	if mode == VP8_V_PRED {
+		var r: I64 = 0
+		for r < size {
+			let dRow = (by + r) * stride + bx
+			var c: I64 = 0
+			for c < size {
+				plane[dRow + c] = if hasAbove {
+					plane[(by - 1) * stride + bx + c]
+				} else {
+					127u8
+				}
+				c += 1
+			}
+			r += 1
+		}
+		return
+	}
+	if mode == VP8_H_PRED {
+		var r: I64 = 0
+		for r < size {
+			let dRow = (by + r) * stride + bx
+			let lv = if hasLeft { plane[dRow - 1] } else { 129u8 }
+			var c: I64 = 0
+			for c < size {
+				plane[dRow + c] = lv
+				c += 1
+			}
+			r += 1
+		}
+		return
+	}
+	if mode == VP8_TM_PRED {
+		let tl = if hasAbove && hasLeft {
+			plane[(by - 1) * stride + bx - 1] as I64
+		} else if hasAbove {
+			129
+		} else {
+			127
+		}
+		var r: I64 = 0
+		for r < size {
+			let dRow = (by + r) * stride + bx
+			let lv = if hasLeft { plane[dRow - 1] as I64 } else { 129 }
+			var c: I64 = 0
+			for c < size {
+				let av = if hasAbove {
+					plane[(by - 1) * stride + bx + c] as I64
+				} else {
+					127
+				}
+				plane[dRow + c] = ClampByte(lv + av - tl)
+				c += 1
+			}
+			r += 1
+		}
+		return
+	}
+	// DC_PRED
+	var dc: I64 = 128
+	if hasAbove && hasLeft {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < size {
+			sum += plane[(by - 1) * stride + bx + i] as I64
+			sum += plane[(by + i) * stride + bx - 1] as I64
+			i += 1
+		}
+		dc = (sum + size) / (size * 2)
+	} else if hasAbove {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < size {
+			sum += plane[(by - 1) * stride + bx + i] as I64
+			i += 1
+		}
+		dc = (sum + (size >> 1)) / size
+	} else if hasLeft {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < size {
+			sum += plane[(by + i) * stride + bx - 1] as I64
+			i += 1
+		}
+		dc = (sum + (size >> 1)) / size
+	}
+	let dcB = ClampByte(dc)
+	var r: I64 = 0
+	for r < size {
+		let dRow = (by + r) * stride + bx
+		var c: I64 = 0
+		for c < size {
+			plane[dRow + c] = dcB
+			c += 1
+		}
+		r += 1
+	}
+}
+
+fun SafeMeasureSquareModeSad(
+	src: List[U8],
+	rec: List[U8],
+	stride: I64,
+	bx: I64,
+	by: I64,
+	size: I64,
+	mode: I64,
+	hasAbove: Bool,
+	hasLeft: Bool,
+) -> I64 {
+	var dc: I64 = 128
+	if mode == VP8_DC_PRED {
+		if hasAbove && hasLeft {
+			var sum: I64 = 0
+			var i: I64 = 0
+			for i < size {
+				sum += rec[(by - 1) * stride + bx + i] as I64
+				sum += rec[(by + i) * stride + bx - 1] as I64
+				i += 1
+			}
+			dc = (sum + size) / (size * 2)
+		} else if hasAbove {
+			var sum: I64 = 0
+			var i: I64 = 0
+			for i < size {
+				sum += rec[(by - 1) * stride + bx + i] as I64
+				i += 1
+			}
+			dc = (sum + (size >> 1)) / size
+		} else if hasLeft {
+			var sum: I64 = 0
+			var i: I64 = 0
+			for i < size {
+				sum += rec[(by + i) * stride + bx - 1] as I64
+				i += 1
+			}
+			dc = (sum + (size >> 1)) / size
+		}
+	}
+	let tl = if hasAbove && hasLeft {
+		rec[(by - 1) * stride + bx - 1] as I64
+	} else if hasAbove {
+		129
+	} else {
+		127
+	}
+	var sad: I64 = 0
+	var r: I64 = 0
+	for r < size {
+		let sRow = (by + r) * stride + bx
+		let lv = if hasLeft { rec[sRow - 1] as I64 } else { 129 }
+		var c: I64 = 0
+		for c < size {
+			let pred = if mode == VP8_V_PRED {
+				if hasAbove {
+					rec[(by - 1) * stride + bx + c] as I64
+				} else {
+					127
+				}
+			} else if mode == VP8_H_PRED {
+				lv
+			} else if mode == VP8_TM_PRED {
+				let av = if hasAbove {
+					rec[(by - 1) * stride + bx + c] as I64
+				} else {
+					127
+				}
+				ClampByte(lv + av - tl) as I64
+			} else {
+				dc
+			}
+			sad += AbsDiff(src[sRow + c] as I64, pred)
+			c += 1
+		}
+		r += 1
+	}
+	sad
+}

@@ -6,13 +6,13 @@
 
 ## 环境要求
 
-- Lin `>= 0.22.0-rc.1`
+- Lin `>= 0.22.0`
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/video" = "0.1.2"
+"lin-community/video" = "0.1.4"
 ```
 
 ## 已实现功能
@@ -27,9 +27,9 @@
   - RFC 6386 §7 精确布尔算术编解码器（`Vp8BoolEncoder` / `Vp8BoolDecoder`，含显式进位传播与截断检测）。
   - §14.1 反量化表、§14.3/14.4 整数 4×4 **IDCT/FDCT** 与 **WHT/IWHT**、§12 16×16/8×8（`DC`/`V`/`H`/`TM`）与全部 10 种 4×4（`B_DC..B_HU`）帧内预测器、§15 **Normal/Simple** 去块环路滤波。
   - **关键帧（I 帧）**：`ParseVp8FrameTag`、`EncodeVp8Keyframe`、`DecodeVp8Keyframe`。
-  - **帧间压缩（P 帧，`src/vp8_inter.lin`，100% 纯安全 Lin）**：`Vp8Encoder`、`Vp8Decoder`、`ParseVp8InterHeader`，内置 `lastFrame`/`goldenFrame` 参考帧缓冲、有界 `16×16` 宏块运动估计与补偿（ME/MC）、宏块级跳过、每 4×4 块 EOB 门控残差编码与死区量化，严格防护截断与越界。
+  - **帧间压缩（P 帧，`src/vp8_inter*.lin`，100% 纯安全 Lin）**：`Vp8Encoder`、`Vp8Decoder`、`ParseVp8InterHeader`，内置 `lastFrame`/`goldenFrame` 参考帧缓冲、有界 `16×16` 宏块运动估计与补偿（ME/MC）、宏块级跳过、每 4×4 块 EOB 门控残差编码与死区量化，严格防护截断与越界。
     - 实测（`128×96`，`quality=85`）：静止场景 P 帧 **`83–164 B`** vs I 帧 **`6,101 B`**（体积下降 **`97.3%–98.6%`**，`PSNR = 44.86–44.93 dB`）；平移场景（每帧 `+4,+2 px`，5 帧）GOP **`7,852 B`** vs 全 I 帧 **`31,176 B`**（总体积下降 **`74.8%`**，平均 P 帧 **`437 B`**，最低 **`PSNR = 44.20 dB`**）。
-- **H.264 / AVC Annex-B 码流解析与封包器（`src/h264_nal.lin`，100% 纯安全 Lin）**：
+- **H.264 / AVC Annex-B 码流解析与封包器（`src/h264_nal.lin`、`src/h264_headers.lin`，100% 纯安全 Lin）**：
   - 3 字节（`00 00 01`）与 4 字节（`00 00 00 01`）起始码切分（`SplitAnnexBNalus`）与封装（`PackAnnexBNalus`、`BuildH264NaluFromRbsp`）。
   - 防竞争字节（`0x03`）转义/去转义（`AddEmulationPrevention`、`RemoveEmulationPrevention`）。
   - 位流读写器（`H264BitReader` / `H264BitWriter`），支持有界无符号/有符号指数哥伦布 `ue(v)`/`se(v)`（前导零硬上限 `31`）。
@@ -48,15 +48,15 @@
 
 ### 基准测试
 
-实测环境：Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench --opt speed --samples 5 --time 300ms .`）：
+实测环境：Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`）：
 
-| 基准项 | `0.1.1` | `0.1.2` | 加速比 | 吞吐量 | 内存分配（`0.1.2`） |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchVp8Idct4x4Batch` | 14.7 us | **9.1 us** | **1.62×** | - | 0 B / 0a |
-| `BenchIvfRoundTrip10Frames` | 5.0 us | **3.7 us** | **1.35×** | **659.7 MB/s** | 5.9 KB / 24a |
-| `BenchYuv420pToRgba1080p` | 14.9 ms | **11.2 ms** | **1.33×** | **705.9 MB/s** | 0 B / 0a |
-| `BenchRgbaToYuv420p1080p` | 12.4 ms | **10.2 ms** | **1.22×** | **779.1 MB/s** | 0 B / 0a |
-| `BenchVp8EncodeDecode128x96` | 1.7 ms | **1.5 ms** | **1.13×** | 7.6 MB/s | **52.1 KB / 17a** |
+| 基准项 | `0.1.4` 中位数 | 吞吐量 | 内存分配 |
+| --- | ---: | ---: | ---: |
+| `BenchVp8Idct4x4Batch` | **11.3 us** | - | `0 B / 0a` |
+| `BenchIvfRoundTrip10Frames` | **4.5 us** | **536.6 MB/s** | `5.9 KB / 24a` |
+| `BenchYuv420pToRgba1080p` | **13.4 ms** | **590.0 MB/s** | `0 B / 0a` |
+| `BenchRgbaToYuv420p1080p` | **11.5 ms** | **685.1 MB/s** | `0 B / 0a` |
+| `BenchVp8EncodeDecode128x96` | **1.8 ms** | **6.4 MB/s** | `46.0 KB / 12a` |
 
 ### 路线图
 - 与外部 `libvpx`/`ffmpeg` VP8 比特流完全互通（RFC 6386 §13.5 1,056 项默认系数概率树、segmentation、多分区令牌解码）及完整 H.264/HEVC/AV1 像素级解码留待后续版本。

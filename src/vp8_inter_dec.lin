@@ -1,0 +1,336 @@
+//! Stateful RFC 6386 VP8 GOP inter-frame (P-frame) decoder.
+
+/// Stateful RFC 6386 VP8 GOP decoder supporting both keyframes (I-frames) and inter-frames (P-frames).
+pub struct Vp8Decoder {
+	width: I64
+	height: I64
+	mbCols: I64
+	mbRows: I64
+	pw: I64
+	ph: I64
+	pcw: I64
+	pch: I64
+	lastY: List[U8]
+	lastU: List[U8]
+	lastV: List[U8]
+	goldenY: List[U8]
+	goldenU: List[U8]
+	goldenV: List[U8]
+	hasRef: Bool
+	limits: VideoLimits
+}
+
+def Vp8Decoder {
+	/// Creates a new stateful VP8 decoder enforcing `limits`.
+	pub fun New(limits: VideoLimits) -> Vp8Decoder {
+		Vp8Decoder{
+			width: 0
+			height: 0
+			mbCols: 0
+			mbRows: 0
+			pw: 0
+			ph: 0
+			pcw: 0
+			pch: 0
+			lastY: []
+			lastU: []
+			lastV: []
+			goldenY: []
+			goldenU: []
+			goldenV: []
+			hasRef: false
+			limits: limits
+		}
+	}
+
+	/// Returns `true` if a valid reference frame has been decoded.
+	pub fun HasReference(self) -> Bool {
+		self.hasRef
+	}
+
+	/// Clears all reference frame buffers.
+	pub fun Reset(var self) {
+		self.width = 0
+		self.height = 0
+		self.mbCols = 0
+		self.mbRows = 0
+		self.pw = 0
+		self.ph = 0
+		self.pcw = 0
+		self.pch = 0
+		self.lastY = []
+		self.lastU = []
+		self.lastV = []
+		self.goldenY = []
+		self.goldenU = []
+		self.goldenV = []
+		self.hasRef = false
+	}
+
+	/// Decodes either a VP8 keyframe (I-frame) or inter-frame (P-frame) and updates reference buffers.
+	pub fun DecodeFrame(var self, data: Slice[U8]) -> Yuv420pFrame ! VideoError {
+		if data.Len() > self.limits.maxFrameBytes {
+			return .Err(VideoError.New(.LimitExceeded, "VP8 frame exceeds limits.maxFrameBytes"))
+		}
+		let tag = try ParseVp8FrameTag(data, self.limits)
+		if tag.isKeyframe {
+			let frame = try DecodeVp8Keyframe(data, self.limits)
+			self.storeKeyframeRef(frame)
+			return .Ok(frame)
+		}
+		if !self.hasRef {
+			return .Err(VideoError.New(.InvalidHeader, "cannot decode VP8 P-frame without prior keyframe"))
+		}
+		if tag.firstPartitionLen <= 0 || data.Len() - 3 < tag.firstPartitionLen {
+			return .Err(VideoError.New(.Truncated, "VP8 inter-frame partition 0 truncated"))
+		}
+		let part0End = 3 + tag.firstPartitionLen
+		if data.Len() - part0End < 1 {
+			return .Err(VideoError.New(.Truncated, "VP8 inter-frame missing token partition"))
+		}
+		var hdrDec = try Vp8BoolDecoder.New(data, 3, part0End)
+		let segEnabled = hdrDec.ReadFlag()
+		if segEnabled {
+			return .Err(VideoError.New(.Unsupported, "VP8 inter-frame segmentation is not supported"))
+		}
+		let simpleFilter = hdrDec.ReadFlag()
+		let filterLevel = hdrDec.ReadLiteral(6) as I64
+		let sharpness = hdrDec.ReadLiteral(3) as I64
+		let lfAdj = hdrDec.ReadFlag()
+		if lfAdj {
+			if hdrDec.ReadFlag() {
+				var i: I64 = 0
+				for i < 8 {
+					if hdrDec.ReadFlag() {
+						_ = hdrDec.ReadSigned(6)
+					}
+					i += 1
+				}
+			}
+		}
+		let log2Parts = hdrDec.ReadLiteral(2) as I64
+		if log2Parts > 3 || (1 << log2Parts) > self.limits.maxPartitions {
+			return .Err(VideoError.New(.LimitExceeded, "VP8 inter-frame token partition count exceeds limit"))
+		}
+		if log2Parts > 0 {
+			return .Err(VideoError.New(
+				.Unsupported,
+				"VP8 inter-frame multi-partition token streams (log2_nbr_of_dct_partitions > 0) are not supported",
+			))
+		}
+		let baseQ = hdrDec.ReadLiteral(7) as I64
+		let y1DcDelta = if hdrDec.ReadFlag() {
+			hdrDec.ReadSigned(4)
+		} else {
+			0
+		}
+		let y2DcDelta = if hdrDec.ReadFlag() {
+			hdrDec.ReadSigned(4)
+		} else {
+			0
+		}
+		let y2AcDelta = if hdrDec.ReadFlag() {
+			hdrDec.ReadSigned(4)
+		} else {
+			0
+		}
+		let uvDcDelta = if hdrDec.ReadFlag() {
+			hdrDec.ReadSigned(4)
+		} else {
+			0
+		}
+		let uvAcDelta = if hdrDec.ReadFlag() {
+			hdrDec.ReadSigned(4)
+		} else {
+			0
+		}
+		let refreshGolden = hdrDec.ReadFlag()
+		let _refreshAlt = hdrDec.ReadFlag()
+		if !refreshGolden {
+			_ = hdrDec.ReadLiteral(2)
+		}
+		_ = hdrDec.ReadLiteral(2)
+		_ = hdrDec.ReadFlag()
+		_ = hdrDec.ReadFlag()
+		_ = hdrDec.ReadFlag()
+		let refreshLast = hdrDec.ReadFlag()
+		let mbNoSkipCoeff = hdrDec.ReadFlag()
+		let probSkipFalse = if mbNoSkipCoeff {
+			hdrDec.ReadLiteral(8) as I64
+		} else {
+			0
+		}
+		let probIntra = hdrDec.ReadLiteral(8) as I64
+		let probLast = hdrDec.ReadLiteral(8) as I64
+		let _probGf = hdrDec.ReadLiteral(8) as I64
+		if hdrDec.IsTruncated() {
+			return .Err(VideoError.New(.Truncated, "VP8 inter-frame header truncated"))
+		}
+
+		let dq = Vp8ComputeDequant(baseQ, y1DcDelta, y2DcDelta, y2AcDelta, uvDcDelta, uvAcDelta)
+		let y1AcQ = dq.1
+		let y2DcQ = dq.2
+		let y2AcQ = dq.3
+		let uvDcQ = dq.4
+		let uvAcQ = dq.5
+
+		var tokDec = try Vp8BoolDecoder.New(data, part0End, data.Len())
+
+		let pw = self.pw
+		let ph = self.ph
+		let pcw = self.pcw
+		let pch = self.pch
+		var yRec = SafeAllocFilledU8(pw * ph, 128u8)
+		var uRec = SafeAllocFilledU8(pcw * pch, 128u8)
+		var vRec = SafeAllocFilledU8(pcw * pch, 128u8)
+
+		var my: I64 = 0
+		for my < self.mbRows {
+			var predMvX: I64 = 0
+			var predMvY: I64 = 0
+			var mx: I64 = 0
+			for mx < self.mbCols {
+				let bx = mx * 16
+				let by = my * 16
+				let hasAbove = my > 0
+				let hasLeft = mx > 0
+
+				let isInter = hdrDec.ReadBool(probIntra)
+				var skipped = false
+				if isInter {
+					let useGolden = hdrDec.ReadBool(probLast)
+					let hasNonZeroMv = hdrDec.ReadBool(192)
+					var mvX: I64 = 0
+					var mvY: I64 = 0
+					if hasNonZeroMv {
+						let matchesPred = hdrDec.ReadBool(160)
+						if matchesPred {
+							mvX = predMvX
+							mvY = predMvY
+						} else {
+							mvX = hdrDec.ReadSigned(6)
+							mvY = hdrDec.ReadSigned(6)
+						}
+					}
+					if mvX < -VP8_MAX_WIRE_MV || mvX > VP8_MAX_WIRE_MV ||
+							mvY < -VP8_MAX_WIRE_MV || mvY > VP8_MAX_WIRE_MV {
+						return .Err(VideoError.New(.CorruptBitstream, "VP8 motion vector out of range"))
+					}
+					if mbNoSkipCoeff {
+						skipped = hdrDec.ReadBool(probSkipFalse)
+					}
+					if hdrDec.IsTruncated() {
+						return .Err(VideoError.New(.Truncated, "VP8 inter-frame mode partition truncated"))
+					}
+					if useGolden {
+						CopyMcBlock16x16(var yRec, self.goldenY, pw, ph, bx, by, mvX, mvY)
+						CopyMcBlock8x8(var uRec, self.goldenU, pcw, pch, mx * 8, my * 8, mvX / 2, mvY / 2)
+						CopyMcBlock8x8(var vRec, self.goldenV, pcw, pch, mx * 8, my * 8, mvX / 2, mvY / 2)
+					} else {
+						CopyMcBlock16x16(var yRec, self.lastY, pw, ph, bx, by, mvX, mvY)
+						CopyMcBlock8x8(var uRec, self.lastU, pcw, pch, mx * 8, my * 8, mvX / 2, mvY / 2)
+						CopyMcBlock8x8(var vRec, self.lastV, pcw, pch, mx * 8, my * 8, mvX / 2, mvY / 2)
+					}
+					predMvX = mvX
+					predMvY = mvY
+				} else {
+					let yMode = hdrDec.ReadLiteral(2) as I64
+					let uvMode = hdrDec.ReadLiteral(2) as I64
+					if mbNoSkipCoeff {
+						skipped = hdrDec.ReadBool(probSkipFalse)
+					}
+					if hdrDec.IsTruncated() {
+						return .Err(VideoError.New(.Truncated, "VP8 inter-frame intra MB header truncated"))
+					}
+					SafePredictSquare(var yRec, pw, bx, by, 16, yMode, hasAbove, hasLeft)
+					SafePredictSquare(var uRec, pcw, mx * 8, my * 8, 8, uvMode, hasAbove, hasLeft)
+					SafePredictSquare(var vRec, pcw, mx * 8, my * 8, 8, uvMode, hasAbove, hasLeft)
+					predMvX = 0
+					predMvY = 0
+				}
+
+				if !skipped {
+					DecodeAndReconstructResidualMb(
+						var yRec,
+						pw,
+						bx,
+						by,
+						var uRec,
+						var vRec,
+						pcw,
+						mx * 8,
+						my * 8,
+						y1AcQ,
+						y2DcQ,
+						y2AcQ,
+						uvDcQ,
+						uvAcQ,
+						var tokDec,
+					)
+					if tokDec.IsTruncated() {
+						return .Err(VideoError.New(.Truncated, "VP8 inter-frame token partition truncated"))
+					}
+				}
+				mx += 1
+			}
+			my += 1
+		}
+
+		let w = self.width
+		let h = self.height
+		let cw = ChromaDim(w)
+		let ch = ChromaDim(h)
+		var out = try Yuv420pFrame.New(w, h, self.limits)
+		SafeCopyPlaneCrop(var out.y, w, h, yRec, pw)
+		SafeCopyPlaneCrop(var out.u, cw, ch, uRec, pcw)
+		SafeCopyPlaneCrop(var out.v, cw, ch, vRec, pcw)
+		if filterLevel > 0 {
+			Vp8ApplyLoopFilter(var out, simpleFilter, filterLevel, sharpness)
+		}
+		if refreshLast {
+			SafeCopyPlaneReplicate(var self.lastY, pw, ph, out.y, w, h)
+			SafeCopyPlaneReplicate(var self.lastU, pcw, pch, out.u, cw, ch)
+			SafeCopyPlaneReplicate(var self.lastV, pcw, pch, out.v, cw, ch)
+		}
+		if refreshGolden {
+			if refreshLast {
+				SafeCopyListU8(var self.goldenY, self.lastY)
+				SafeCopyListU8(var self.goldenU, self.lastU)
+				SafeCopyListU8(var self.goldenV, self.lastV)
+			} else {
+				SafeCopyPlaneReplicate(var self.goldenY, pw, ph, out.y, w, h)
+				SafeCopyPlaneReplicate(var self.goldenU, pcw, pch, out.u, cw, ch)
+				SafeCopyPlaneReplicate(var self.goldenV, pcw, pch, out.v, cw, ch)
+			}
+		}
+		.Ok(out)
+	}
+
+	fun storeKeyframeRef(var self, frame: Yuv420pFrame) {
+		let w = frame.width
+		let h = frame.height
+		let cw = ChromaDim(w)
+		let ch = ChromaDim(h)
+		self.width = w
+		self.height = h
+		self.mbCols = (w - 1) / 16 + 1
+		self.mbRows = (h - 1) / 16 + 1
+		self.pw = self.mbCols * 16
+		self.ph = self.mbRows * 16
+		self.pcw = self.mbCols * 8
+		self.pch = self.mbRows * 8
+		self.lastY = SafeAllocFilledU8(self.pw * self.ph, 128u8)
+		self.lastU = SafeAllocFilledU8(self.pcw * self.pch, 128u8)
+		self.lastV = SafeAllocFilledU8(self.pcw * self.pch, 128u8)
+		SafeCopyPlaneReplicate(var self.lastY, self.pw, self.ph, frame.y, w, h)
+		SafeCopyPlaneReplicate(var self.lastU, self.pcw, self.pch, frame.u, cw, ch)
+		SafeCopyPlaneReplicate(var self.lastV, self.pcw, self.pch, frame.v, cw, ch)
+		self.goldenY = SafeAllocFilledU8(self.pw * self.ph, 128u8)
+		self.goldenU = SafeAllocFilledU8(self.pcw * self.pch, 128u8)
+		self.goldenV = SafeAllocFilledU8(self.pcw * self.pch, 128u8)
+		SafeCopyListU8(var self.goldenY, self.lastY)
+		SafeCopyListU8(var self.goldenU, self.lastU)
+		SafeCopyListU8(var self.goldenV, self.lastV)
+		self.hasRef = true
+	}
+}

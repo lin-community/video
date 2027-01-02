@@ -1,0 +1,287 @@
+//! Pure-Lin VP8 inter-frame macroblock residual encoding and reconstruction.
+
+/// Transforms, quantizes, emits (unless all-zero skip), and reconstructs residuals for one MB.
+/// Returns `true` if all quantized coefficients are zero (`mb_skip_coeff = true`).
+fun EncodeAndReconstructResidualMb(
+	ySrc: List[U8],
+	var yRec: List[U8],
+	pw: I64,
+	bx: I64,
+	by: I64,
+	uSrc: List[U8],
+	var uRec: List[U8],
+	vSrc: List[U8],
+	var vRec: List[U8],
+	pcw: I64,
+	cbx: I64,
+	cby: I64,
+	y1AcQ: I64,
+	y2DcQ: I64,
+	y2AcQ: I64,
+	uvDcQ: I64,
+	uvAcQ: I64,
+	var tokEnc: Vp8BoolEncoder,
+) -> Bool {
+	var y2In: Array[I64, 16] = Array.Zero()
+	var y1AcQArr: Array[I64, 256] = Array.Zero()
+	var uQArr: Array[I64, 64] = Array.Zero()
+	var vQArr: Array[I64, 64] = Array.Zero()
+	var anyNonZero = false
+
+	var bi: I64 = 0
+	for bi < 16 {
+		let br = (bi >> 2) * 4
+		let bc = (bi & 3) * 4
+		let block = SafeFdct4x4Sub(ySrc, yRec, pw, bx + bc, by + br)
+		y2In[bi] = block[0]
+		var k: I64 = 1
+		for k < 16 {
+			let z = VP8_ZIGZAG[k]
+			let q = InterQuantizeDiv(block[z], y1AcQ)
+			y1AcQArr[bi * 16 + k] = q
+			if q != 0 {
+				anyNonZero = true
+			}
+			k += 1
+		}
+		bi += 1
+	}
+	let y2Trans = SafeFwht4x4(y2In)
+	var y2Q: Array[I64, 16] = Array.Zero()
+	var y2Dequant: Array[I64, 16] = Array.Zero()
+	var k: I64 = 0
+	for k < 16 {
+		let z = VP8_ZIGZAG[k]
+		let qv = if k == 0 { y2DcQ } else { y2AcQ }
+		let q = InterQuantizeDiv(y2Trans[z], qv)
+		y2Q[k] = q
+		if q != 0 {
+			anyNonZero = true
+			y2Dequant[z] = q * qv
+		}
+		k += 1
+	}
+
+	bi = 0
+	for bi < 4 {
+		let br = (bi >> 1) * 4
+		let bc = (bi & 1) * 4
+		let ub = SafeFdct4x4Sub(uSrc, uRec, pcw, cbx + bc, cby + br)
+		let vb = SafeFdct4x4Sub(vSrc, vRec, pcw, cbx + bc, cby + br)
+		var ck: I64 = 0
+		for ck < 16 {
+			let z = VP8_ZIGZAG[ck]
+			let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+			let uq = InterQuantizeDiv(ub[z], qv)
+			let vq = InterQuantizeDiv(vb[z], qv)
+			uQArr[bi * 16 + ck] = uq
+			vQArr[bi * 16 + ck] = vq
+			if uq != 0 || vq != 0 {
+				anyNonZero = true
+			}
+			ck += 1
+		}
+		bi += 1
+	}
+
+	if !anyNonZero {
+		return true
+	}
+
+	// Emit Y2 + Y1 + U + V quantized coefficients with per-block EOB gating and reconstruct.
+	let y2Inv = SafeIwht4x4(y2Dequant)
+	WriteInterBlockCoeffs(var tokEnc, y2Q, 0)
+	bi = 0
+	for bi < 16 {
+		var blkQ: Array[I64, 16] = Array.Zero()
+		var deq: Array[I64, 16] = Array.Zero()
+		deq[0] = y2Inv[bi]
+		var hasAc = false
+		var ck: I64 = 1
+		for ck < 16 {
+			let q = y1AcQArr[bi * 16 + ck]
+			blkQ[ck] = q
+			if q != 0 {
+				deq[VP8_ZIGZAG[ck]] = q * y1AcQ
+				hasAc = true
+			}
+			ck += 1
+		}
+		WriteInterBlockCoeffs(var tokEnc, blkQ, 1)
+		let br = (bi >> 2) * 4
+		let bc = (bi & 3) * 4
+		if hasAc {
+			SafeIdct4x4Add(deq, var yRec, pw, bx + bc, by + br)
+		} else if deq[0] != 0 {
+			SafeIdct4x4DcAdd(deq[0], var yRec, pw, bx + bc, by + br)
+		}
+		bi += 1
+	}
+
+	// U plane
+	bi = 0
+	for bi < 4 {
+		var blkQ: Array[I64, 16] = Array.Zero()
+		var deq: Array[I64, 16] = Array.Zero()
+		var hasAc = false
+		var ck: I64 = 0
+		for ck < 16 {
+			let q = uQArr[bi * 16 + ck]
+			blkQ[ck] = q
+			if q != 0 {
+				let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+				deq[VP8_ZIGZAG[ck]] = q * qv
+				if ck > 0 {
+					hasAc = true
+				}
+			}
+			ck += 1
+		}
+		WriteInterBlockCoeffs(var tokEnc, blkQ, 0)
+		let br = (bi >> 1) * 4
+		let bc = (bi & 1) * 4
+		if hasAc {
+			SafeIdct4x4Add(deq, var uRec, pcw, cbx + bc, cby + br)
+		} else if deq[0] != 0 {
+			SafeIdct4x4DcAdd(deq[0], var uRec, pcw, cbx + bc, cby + br)
+		}
+		bi += 1
+	}
+
+	// V plane
+	bi = 0
+	for bi < 4 {
+		var blkQ: Array[I64, 16] = Array.Zero()
+		var deq: Array[I64, 16] = Array.Zero()
+		var hasAc = false
+		var ck: I64 = 0
+		for ck < 16 {
+			let q = vQArr[bi * 16 + ck]
+			blkQ[ck] = q
+			if q != 0 {
+				let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+				deq[VP8_ZIGZAG[ck]] = q * qv
+				if ck > 0 {
+					hasAc = true
+				}
+			}
+			ck += 1
+		}
+		WriteInterBlockCoeffs(var tokEnc, blkQ, 0)
+		let br = (bi >> 1) * 4
+		let bc = (bi & 1) * 4
+		if hasAc {
+			SafeIdct4x4Add(deq, var vRec, pcw, cbx + bc, cby + br)
+		} else if deq[0] != 0 {
+			SafeIdct4x4DcAdd(deq[0], var vRec, pcw, cbx + bc, cby + br)
+		}
+		bi += 1
+	}
+	false
+}
+
+fun DecodeAndReconstructResidualMb(
+	var yRec: List[U8],
+	pw: I64,
+	bx: I64,
+	by: I64,
+	var uRec: List[U8],
+	var vRec: List[U8],
+	pcw: I64,
+	cbx: I64,
+	cby: I64,
+	y1AcQ: I64,
+	y2DcQ: I64,
+	y2AcQ: I64,
+	uvDcQ: I64,
+	uvAcQ: I64,
+	var tokDec: Vp8BoolDecoder,
+) {
+	let y2Q = ReadInterBlockCoeffs(var tokDec, 0)
+	var y2Dequant: Array[I64, 16] = Array.Zero()
+	var k: I64 = 0
+	for k < 16 {
+		if y2Q[k] != 0 {
+			let qv = if k == 0 { y2DcQ } else { y2AcQ }
+			y2Dequant[VP8_ZIGZAG[k]] = y2Q[k] * qv
+		}
+		k += 1
+	}
+	let y2Inv = SafeIwht4x4(y2Dequant)
+
+	var bi: I64 = 0
+	for bi < 16 {
+		let blkQ = ReadInterBlockCoeffs(var tokDec, 1)
+		var deq: Array[I64, 16] = Array.Zero()
+		deq[0] = y2Inv[bi]
+		var hasAc = false
+		var ck: I64 = 1
+		for ck < 16 {
+			if blkQ[ck] != 0 {
+				deq[VP8_ZIGZAG[ck]] = blkQ[ck] * y1AcQ
+				hasAc = true
+			}
+			ck += 1
+		}
+		let br = (bi >> 2) * 4
+		let bc = (bi & 3) * 4
+		if hasAc {
+			SafeIdct4x4Add(deq, var yRec, pw, bx + bc, by + br)
+		} else if deq[0] != 0 {
+			SafeIdct4x4DcAdd(deq[0], var yRec, pw, bx + bc, by + br)
+		}
+		bi += 1
+	}
+
+	bi = 0
+	for bi < 4 {
+		let blkQ = ReadInterBlockCoeffs(var tokDec, 0)
+		var deq: Array[I64, 16] = Array.Zero()
+		var hasAc = false
+		var ck: I64 = 0
+		for ck < 16 {
+			if blkQ[ck] != 0 {
+				let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+				deq[VP8_ZIGZAG[ck]] = blkQ[ck] * qv
+				if ck > 0 {
+					hasAc = true
+				}
+			}
+			ck += 1
+		}
+		let br = (bi >> 1) * 4
+		let bc = (bi & 1) * 4
+		if hasAc {
+			SafeIdct4x4Add(deq, var uRec, pcw, cbx + bc, cby + br)
+		} else if deq[0] != 0 {
+			SafeIdct4x4DcAdd(deq[0], var uRec, pcw, cbx + bc, cby + br)
+		}
+		bi += 1
+	}
+
+	bi = 0
+	for bi < 4 {
+		let blkQ = ReadInterBlockCoeffs(var tokDec, 0)
+		var deq: Array[I64, 16] = Array.Zero()
+		var hasAc = false
+		var ck: I64 = 0
+		for ck < 16 {
+			if blkQ[ck] != 0 {
+				let qv = if ck == 0 { uvDcQ } else { uvAcQ }
+				deq[VP8_ZIGZAG[ck]] = blkQ[ck] * qv
+				if ck > 0 {
+					hasAc = true
+				}
+			}
+			ck += 1
+		}
+		let br = (bi >> 1) * 4
+		let bc = (bi & 1) * 4
+		if hasAc {
+			SafeIdct4x4Add(deq, var vRec, pcw, cbx + bc, cby + br)
+		} else if deq[0] != 0 {
+			SafeIdct4x4DcAdd(deq[0], var vRec, pcw, cbx + bc, cby + br)
+		}
+		bi += 1
+	}
+}

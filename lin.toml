@@ -1,6 +1,6 @@
 [package]
 name = "video"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin zero-dependency video codec core: IVF/Y4M/MJPEG, BT.601/709 YUV420p<->RGBA, RFC 6386 VP8 I/P-frame codec with ME/MC, and H.264 Annex-B NAL/SPS/PPS/Slice parser."
